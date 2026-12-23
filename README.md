@@ -186,6 +186,12 @@ AQI and UV come from **Open-Meteo AQ** as their own nowcast row, not as if the M
 
 Python 3.11+ · Textual 8 · httpx. One location, many sources, now.
 
+A Blood reimplementation (sources, engine, all output skins, disk cache
+shared byte-for-byte with this build, and a full-screen TUI) lives in
+[`blood/`](blood/README.md); the Python build above remains the reference.
+A Rust port with the same parity plus an Omarchy bar widget lives in
+`wxnow-rs` alongside it.
+
 Agents and contributors: see [AGENTS.md](AGENTS.md). Recapture docs shots with `python scripts/capture_screenshots.py`.
 
 ## License

@@ -1,0 +1,362 @@
+namespace wxnow.fetch
+
+// Watch-mode threshold notifications. Mirrors src/wxnow/notify.py:
+// trips are computed from the snapshot, deduped per pin against the
+// shared notify_state.json in the cache dir (same file/format as the
+// Python build), and emitted via notify-send when available.
+
+pub struct Trip {
+    pub key: str = "",
+    pub title: str = "",
+    pub body: str = "",
+}
+
+fn severity_rank(s: str) -> i64 {
+    match std.text.lower(s.clone()) {
+        "unknown" => 0i64,
+        "minor" => 1i64,
+        "moderate" => 2i64,
+        "severe" => 3i64,
+        "extreme" => 4i64,
+        _ => 0i64,
+    }
+}
+
+fn severity_need(sev: str) -> i64 {
+    match std.text.lower(sev.clone()) {
+        "unknown" => 0i64,
+        "minor" => 1i64,
+        "moderate" => 2i64,
+        "severe" => 3i64,
+        "extreme" => 4i64,
+        _ => 3i64,
+    }
+}
+
+fn fmt0(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 0u64)
+}
+
+pub fn notify_trips(snap: wxnow.core.Snapshot, cfg: Config) -> Vec<Trip> {
+    let trips: Vec<Trip> = []
+    match snap.primary() {
+        Option.Some(pv) => {
+            let o: wxnow.core.Observation = pv.to_owned()
+            match o.wind_gust_mps {
+                Option.Some(gm) => {
+                    match cfg.notify_gust_kt {
+                        Option.Some(lim) => {
+                            let g: f64 = gm * wxnow.core.KT_PER_MPS
+                            if g >= lim {
+                                trips.push(Trip {
+                                    key: "gust",
+                                    title: "wxnow gust ${fmt0(g)} kt",
+                                    body: "${snap.pin.name}: gust ${fmt0(g)} kt (limit ${fmt_f64_local(lim)})",
+                                })
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    let aqi_obs: Option<wxnow.core.Observation> = Option.None
+    match snap.by_id(cfg.fill_aqi.clone()) {
+        Option.Some(fv) => {
+            let fo: wxnow.core.Observation = fv.to_owned()
+            match fo.aqi_us {
+                Option.Some(_) => { aqi_obs = Option.Some(fo.clone()) }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    match aqi_obs.clone() {
+        Option.None => {
+            for o in snap.observations.clone() {
+                match o.aqi_us {
+                    Option.Some(_) => {
+                        aqi_obs = Option.Some(o.clone())
+                        break
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        Option.Some(_) => {}
+    }
+    match aqi_obs.clone() {
+        Option.Some(ao) => {
+            match (ao.aqi_us, cfg.notify_aqi) {
+                (Option.Some(aqv), Option.Some(lim)) => {
+                    if aqv >= lim {
+                        trips.push(Trip {
+                            key: "aqi",
+                            title: "wxnow AQI ${fmt0(aqv)}",
+                            body: "${snap.pin.name}: US AQI ${fmt0(aqv)} (${ao.aqi_category.clone() ?? ""})",
+                        })
+                    }
+                }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    match cfg.notify_alert_severity.clone() {
+        Option.Some(sev) => {
+            let need: i64 = severity_need(sev.clone())
+            for a in snap.alerts.clone() {
+                if severity_rank(a.severity.clone()) >= need {
+                    let body: str = if a.headline.is_empty() { a.event.clone() } else { a.headline.clone() }
+                    let key: str = if a.id.is_empty() { "alert:${a.event}" } else { "alert:${a.id}" }
+                    trips.push(Trip {
+                        key: key.clone(),
+                        title: "wxnow ${a.event}",
+                        body: body.clone(),
+                    })
+                }
+            }
+        }
+        Option.None => {}
+    }
+    if cfg.notify_lightning {
+        match snap.lightning.clone() {
+            Option.Some(l) => {
+                if l.count_40km > 0i64 {
+                    trips.push(Trip {
+                        key: "lightning",
+                        title: "wxnow lightning ${l.count_40km} / 40 km",
+                        body: "${snap.pin.name}: ${l.count_20km} strikes/stations in 20 km, ${l.count_40km} in 40 km",
+                    })
+                }
+            }
+            Option.None => {}
+        }
+    }
+    trips
+}
+
+pub fn notify_pin_key(pin: wxnow.core.Pin) -> str {
+    let who: str = if !pin.query.is_empty() { pin.query.clone() } else { pin.name.clone() }
+    "${std.text.fmt_f64_fixed_ties_even(pin.lat, 3u64)},${std.text.fmt_f64_fixed_ties_even(pin.lon, 3u64)}:${who}"
+}
+
+pub fn notify_state_path(cfg: Config) -> str {
+    match cache_dir_of(cfg.clone()) {
+        Option.Some(d) => {
+            // cache_dir is .../wxnow/http; state sits beside it (Python layout).
+            if d.ends_with("/http") {
+                "${slice_str(d.clone(), 0u64, d.len() - 5u64)}/notify_state.json"
+            } else {
+                "${d}/notify_state.json"
+            }
+        }
+        Option.None => "/tmp/wxnow-notify-state.json",
+    }
+}
+
+// Minimal parser for the shared {"pin": ["key", ...]} state object
+// (std.json.Value has no key enumeration).
+fn state_skip_ws(text: str, i_in: u64) -> u64 {
+    let i: u64 = i_in
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+fn state_parse_string(text: str, i_in: u64) -> (str, u64) {
+    let i: u64 = i_in
+    let out: str = ""
+    if i >= text.len() || text.byte(i) != 34u8 { return (out.clone(), i) }
+    i += 1u64
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if c == 34u8 {
+            i += 1u64
+            break
+        }
+        if c == 92u8 && i + 1u64 < text.len() {
+            let n: u8 = text.byte(i + 1u64)
+            if n == 110u8 {
+                out.push("\n")
+                i += 2u64
+            } else if n == 116u8 {
+                out.push("\t")
+                i += 2u64
+            } else if n == 114u8 {
+                out.push("\r")
+                i += 2u64
+            } else if n == 117u8 && i + 5u64 < text.len() + 1u64 {
+                let hexpart: str = slice_str(text.clone(), i + 2u64, i + 6u64)
+                let decoded: Option<u64> = try { Option.Some(std.num.parse_u64(hexpart.clone())?) } catch { _ => Option.None }
+                match decoded {
+                    Option.Some(cp) => { out.push_scalar(cp.to_u32()) }
+                    Option.None => {}
+                }
+                i += 6u64
+            } else {
+                out.push_scalar(n.to_u32())
+                i += 2u64
+            }
+        } else {
+            // copy one UTF-8 char through by codepoint decode
+            let dec: std.text.Decoded = std.text.decode_char(text.clone(), i)
+            out.push_scalar(dec.c)
+            i += dec.len
+        }
+    }
+    (out.clone(), i)
+}
+
+pub fn notify_parse_state(text: str) -> Vec<(str, Vec<str>)> {
+    let out: Vec<(str, Vec<str>)> = []
+    let i: u64 = state_skip_ws(text.clone(), 0u64)
+    if i >= text.len() || text.byte(i) != 123u8 { return out }
+    i += 1u64
+    i = state_skip_ws(text.clone(), i)
+    if i < text.len() && text.byte(i) == 125u8 { return out }
+    while i < text.len() {
+        i = state_skip_ws(text.clone(), i)
+        if i >= text.len() || text.byte(i) == 125u8 { break }
+        let (pin_key, ni): (str, u64) = state_parse_string(text.clone(), i)
+        i = state_skip_ws(text.clone(), ni)
+        if i < text.len() && text.byte(i) == 58u8 { i += 1u64 }
+        i = state_skip_ws(text.clone(), i)
+        let keys: Vec<str> = []
+        if i < text.len() && text.byte(i) == 91u8 {
+            i += 1u64
+            i = state_skip_ws(text.clone(), i)
+            if i < text.len() && text.byte(i) != 93u8 {
+                while i < text.len() {
+                    let (k2, ni2): (str, u64) = state_parse_string(text.clone(), i)
+                    keys.push(k2.clone())
+                    i = state_skip_ws(text.clone(), ni2)
+                    if i < text.len() && text.byte(i) == 44u8 {
+                        i += 1u64
+                        i = state_skip_ws(text.clone(), i)
+                        continue
+                    }
+                    break
+                }
+            }
+            if i < text.len() && text.byte(i) == 93u8 { i += 1u64 }
+        }
+        out.push((pin_key.clone(), keys.clone()))
+        i = state_skip_ws(text.clone(), i)
+        if i < text.len() && text.byte(i) == 44u8 { i += 1u64 }
+    }
+    out
+}
+
+pub fn notify_serialize_state(state: Vec<(str, Vec<str>)>) -> str {
+    let parts: Vec<str> = []
+    for (pin_key, keys) in state.clone() {
+        let kparts: Vec<str> = []
+        for k in keys.clone() {
+            kparts.push("\"${json_escape_local(k.clone())}\"")
+        }
+        parts.push("\"${json_escape_local(pin_key.clone())}\": [${std.text.join(kparts.clone(), ", ")}]")
+    }
+    "{${std.text.join(parts.clone(), ", ")}}"
+}
+
+fn notify_load_state(path: str) -> Vec<(str, Vec<str>)> needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+    if text.is_empty() { return [] }
+    notify_parse_state(text.clone())
+}
+
+fn notify_emit_one(trip: Trip) -> () needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let argv: Vec<str> = ["notify-send", "--app-name=wxnow", "--", trip.title.clone(), trip.body.clone()]
+    let cmd: std.sys.Command = std.sys.argv_command(argv)
+    let ran: bool = try { std.sys.Process.run(cmd)?; true } catch { _ => false }
+    if !ran {
+        std.sys.Stdio.write_out("NOTIFY ${trip.title}: ${trip.body}\n")?
+    }
+}
+
+pub fn notify_evaluate_emit(snap: wxnow.core.Snapshot, cfg: Config) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let trips: Vec<Trip> = notify_trips(snap.clone(), cfg.clone())
+    let pin_key: str = notify_pin_key(snap.pin.clone())
+    let path: str = notify_state_path(cfg.clone())
+    let state: Vec<(str, Vec<str>)> = notify_load_state(path.clone())
+    let prev: Vec<str> = []
+    for (pk, ks) in state.clone() {
+        if pk == pin_key { prev = ks.clone() }
+    }
+    let new_trips: Vec<Trip> = []
+    let cur_keys: Vec<str> = []
+    for t in trips.clone() {
+        cur_keys.push(t.key.clone())
+        if !prev.contains(t.key.clone()) {
+            new_trips.push(t.clone())
+        }
+    }
+    cur_keys.sort()
+    let merged: Vec<(str, Vec<str>)> = []
+    let replaced: bool = false
+    for (pk, ks) in state.clone() {
+        if pk == pin_key {
+            merged.push((pk.clone(), cur_keys.clone()))
+            replaced = true
+        } else {
+            merged.push((pk.clone(), ks.clone()))
+        }
+    }
+    if !replaced {
+        merged.push((pin_key.clone(), cur_keys.clone()))
+    }
+    let parent_try: Option<str> = try { Option.Some(std.path.parent(path.clone())?) } catch { _ => Option.None }
+    match parent_try {
+        Option.Some(parent) => {
+            let _m: bool = try { std.sys.Fs.make_dir_all(parent.clone())?; true } catch { _ => false }
+        }
+        Option.None => {}
+    }
+    let payload: str = notify_serialize_state(merged.clone())
+    let _w: bool = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(payload.clone()))?; true } catch { _ => false }
+    for t in new_trips.clone() {
+        notify_emit_one(t.clone())?
+    }
+}
+
+test "notify trips gust and severity" {
+    let snap: wxnow.core.Snapshot = wxnow.core.Snapshot {
+        pin: wxnow.core.Pin { query: "KTUL", name: "KTUL", lat: 36.198, lon: -95.888 },
+        primary_id: Option.Some("metar"),
+        observations: [wxnow.core.Observation { source_id: "metar", kind: "observation", temperature_c: Option.Some(20.0), wind_gust_mps: Option.Some(25.0) }],
+        alerts: [wxnow.core.Alert { id: "a1", event: "Tornado Watch", headline: "Tornado Watch issued", severity: "Severe" }],
+    }
+    let c1: Config = Config {}
+    let trips: Vec<Trip> = notify_trips(snap.clone(), c1)
+    assert trips.len() == 2u64
+    let c2: Config = Config { notify_gust_kt: Option.None, notify_alert_severity: Option.None }
+    let trips2: Vec<Trip> = notify_trips(snap.clone(), c2)
+    assert trips2.is_empty()
+    let c3: Config = Config { notify_alert_severity: Option.Some("extreme") }
+    let trips3: Vec<Trip> = notify_trips(snap.clone(), c3)
+    assert trips3.len() == 1u64
+}
+
+test "notify state parse python format" {
+    let text: str = "{\"36.198,-95.888:KTUL\": [\"gust\"], \"40.640,-73.779:KJFK\": [\"aqi\", \"alert:x\"]}"
+    let st: Vec<(str, Vec<str>)> = notify_parse_state(text)
+    assert st.len() == 2u64
+    assert st[0u64].0 == "36.198,-95.888:KTUL"
+    assert st[0u64].1.len() == 1u64
+    assert st[1u64].1.len() == 2u64
+    let round: Vec<(str, Vec<str>)> = notify_parse_state(notify_serialize_state(st.clone()))
+    assert round.len() == 2u64
+    assert round[1u64].1[1u64] == "alert:x"
+    assert notify_parse_state("[]").is_empty()
+    assert notify_parse_state("").is_empty()
+}

@@ -1,0 +1,3182 @@
+namespace wxnow.fetch
+
+// Config, HTTP/JSON plumbing, geo resolution, sources, and the engine.
+// Mirrors src/wxnow/{config,geo,engine}.py and src/wxnow/sources/*.py for the
+// metar / nws / nws-alerts / open-meteo / open-meteo-aq plugins. Radar, tides,
+// buoy, sigmet, airnow and lightning are not ported yet (skipped silently,
+// like a missing adapter in Python).
+
+pub struct Config {
+    pub units: wxnow.core.Units = wxnow.core.Units.Imperial,
+    pub refresh_secs: i64 = 120,
+    pub reduced_motion: bool = false,
+    pub theme: str = "auto",
+    pub default_location: Option<str> = Option.None,
+    pub favorites: Vec<str> = ["Miami, FL", "KTUL", "KBOS", "KJFK", "KSFO"],
+    pub primary: str = "metar",
+    pub enabled: Vec<str> = ["metar", "nws", "nws-alerts", "open-meteo", "open-meteo-aq", "radar", "tides", "buoy", "sigmet", "airnow", "lightning"],
+    pub keys: Vec<(str, str)> = [],
+    pub preset: str = "default",
+    pub hero: str = "gauges",
+    pub show_raw: bool = true,
+    pub line_format: str = "plain",
+    pub contact: str = "wxnow@localhost",
+    pub fill_aqi: str = "open-meteo-aq",
+    pub fill_uv: str = "open-meteo-aq",
+    pub notify_gust_kt: Option<f64> = Option.Some(40.0),
+    pub notify_aqi: Option<f64> = Option.Some(150.0),
+    pub notify_alert_severity: Option<str> = Option.Some("severe"),
+    pub notify_lightning: bool = false,
+    pub offline: bool = false,
+    pub cache_dir: Option<str> = Option.None,
+    // Runtime-only (set in load_phase from tty/env; not persisted):
+    pub use_color: bool = false,
+    pub card_width: u64 = 100,
+    // Runtime-only Omarchy palette (packed 0xRRGGBB, 0 = unset), resolved
+    // in load_phase from ~/.local/state/omarchy/current/theme/colors.toml.
+    pub pal_fg: u32 = 0,
+    pub pal_bg: u32 = 0,
+    pub pal_accent: u32 = 0,
+    pub pal_muted: u32 = 0,
+    pub pal_urgent: u32 = 0,
+    pub pal_green: u32 = 0,
+    pub pal_yellow: u32 = 0,
+    pub pal_cyan: u32 = 0,
+    pub pal_light: bool = false,
+    pub path: Option<str> = Option.None,
+}
+
+pub fn cfg_keys_set(move cfg: Config, key: str, value: str) -> Config {
+    let found: bool = false
+    for (k2, _v2) in cfg.keys.clone() {
+        if k2 == key { found = true }
+    }
+    if found {
+        let rebuilt: Vec<(str, str)> = []
+        for (k3, v3) in cfg.keys.clone() {
+            if k3 == key { rebuilt.push((k3.clone(), value.clone())) } else { rebuilt.push((k3.clone(), v3.clone())) }
+        }
+        cfg.keys = rebuilt
+    } else {
+        cfg.keys.push((key.clone(), value.clone()))
+    }
+    cfg
+}
+
+// Optional source credentials: [sources] keys table first, then the
+// WXNOW_<KEY>_KEY / <KEY>_API_KEY env vars, exactly like Python load_config.
+pub fn cfg_key(cfg: Config, id: str) -> Option<str> {
+    for (k2, v) in cfg.keys.clone() {
+        if k2 == id && !v.is_empty() { return Option.Some(v.clone()) }
+    }
+    Option.None
+}
+
+pub fn user_agent(cfg: Config) -> str {
+    "wxnow/${wxnow.core.VERSION} (${cfg.contact}; observation-console)"
+}
+
+fn config_path_from(env_path: Option<str>, home: Option<str>) -> Option<str> {
+    match env_path {
+        Option.Some(p) => {
+            if !p.is_empty() { return Option.Some(p.clone()) }
+        }
+        Option.None => {}
+    }
+    match home {
+        Option.Some(h) => Option.Some("$h/.config/wxnow/config.toml"),
+        Option.None => Option.None,
+    }
+}
+
+fn env_var(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+fn toml_string_value(raw: str) -> str {
+    // value may be "quoted" with a trailing # comment
+    let t: str = raw.trim().clone()
+    if t.starts_with("\"") {
+        let inner: str = match find_ch(t.clone(), "\"") {
+            Option.Some(first) => {
+                match find_ch_from(t.clone(), "\"", first + 1u64) {
+                    Option.Some(last) => slice_str(t.clone(), first + 1u64, last),
+                    Option.None => slice_from_str(t.clone(), first + 1u64),
+                }
+            }
+            Option.None => t.clone(),
+        }
+        return inner
+    }
+    // bare token: drop trailing comment
+    let parts: Vec<str> = t.split("#")
+    let head: str = if parts.is_empty() { "" } else { parts[0u64].clone() }
+    head.trim().clone()
+}
+
+fn toml_bool_value(raw: str) -> Option<bool> {
+    match toml_string_value(raw.clone()) {
+        "true" => Option.Some(true),
+        "false" => Option.Some(false),
+        _ => Option.None,
+    }
+}
+
+// `false` disables a threshold (Python _threshold); invalid means unset.
+fn toml_threshold(raw: str) -> (bool, Option<f64>) {
+    let v: str = toml_string_value(raw.clone())
+    if v == "false" { return (true, Option.None) }
+    let parsed: Option<f64> = try { Option.Some(std.num.parse_f64(v)?) } catch { _ => Option.None }
+    match parsed {
+        Option.Some(x) => {
+            if x >= 0.0 && x == x && x != std.f64.INFINITY { (true, Option.Some(x)) } else { (false, Option.None) }
+        }
+        Option.None => (false, Option.None),
+    }
+}
+
+// One `key = value` pair out of an inline table like { aqi = "x", uv = "y" }.
+fn inline_kv(raw: str, key: str) -> Option<str> {
+    let needle: str = "${key} =".clone()
+    match find_ch(raw.clone(), needle.clone()) {
+        Option.Some(at) => {
+            let after: str = slice_from_str(raw.clone(), at + needle.len())
+            Option.Some(toml_string_value(after))
+        }
+        Option.None => {
+            let needle2: str = "${key}=".clone()
+            match find_ch(raw.clone(), needle2.clone()) {
+                Option.Some(at2) => {
+                    let after2: str = slice_from_str(raw.clone(), at2 + needle2.len())
+                    Option.Some(toml_string_value(after2))
+                }
+                Option.None => Option.None,
+            }
+        }
+    }
+}
+
+fn inline_pairs(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in raw.clone().split(",") {
+        match find_ch(part.clone(), "=") {
+            Option.Some(eq) => {
+                let k0: str = slice_str(part.clone(), 0u64, eq).trim().clone()
+                let k: str = if k0.starts_with("{") { slice_from_str(k0.clone(), 1u64).trim().clone() } else { k0 }
+                let v: str = toml_string_value(slice_from_str(part.clone(), eq + 1u64))
+                if !k.is_empty() && !v.is_empty() { out.push((k.clone(), v)) }
+            }
+            Option.None => {}
+        }
+    }
+    out
+}
+
+fn find_ch(s: str, ch: str) -> Option<u64> { find_ch_from(s, ch, 0u64) }
+
+fn find_ch_from(s: str, ch: str, from: u64) -> Option<u64> {
+    let r: Option<u64> = try { Option.Some(s.find_from(ch, from)?) } catch { _ => Option.None }
+    r
+}
+
+fn slice_str(s: str, a: u64, b: u64) -> str {
+    if a >= s.len() || b > s.len() || a > b { return "" }
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+fn slice_from_str(s: str, a: u64) -> str {
+    if a >= s.len() { return "" }
+    let v: view str = s[a..]
+    v.to_owned()
+}
+
+fn quoted_strings_in(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 34u8 {
+            match find_ch_from(s.clone(), "\"", i + 1u64) {
+                Option.Some(j) => {
+                    out.push(slice_str(s.clone(), i + 1u64, j))
+                    i = j + 1u64
+                }
+                Option.None => { break }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn load_config(path_override: Option<str>) -> Config needs { std.sys.Fs, std.sys.Env } {
+    let env_path: Option<str> = env_var("WXNOW_CONFIG")
+    let home: Option<str> = env_var("HOME")
+    let resolved_path: Option<str> = match path_override {
+        Option.Some(p) => Option.Some(p.clone()),
+        Option.None => config_path_from(env_path.clone(), home.clone()),
+    }
+    let cfg: Config = Config { path: resolved_path.clone() }
+    match resolved_path {
+        Option.Some(path) => {
+            let text_try: Option<str> = try { Option.Some(std.sys.Fs.read_text(path.clone())?) } catch { _ => Option.None }
+            let text_opt: Option<str> = text_try
+            match text_opt {
+                Option.Some(text) => { apply_config_text(mut cfg, text) }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    // env overrides (same set as Python)
+    match env_var("WXNOW_UNITS") {
+        Option.Some(u) => {
+            match wxnow.core.Units.parse(u.clone()) {
+                Option.Some(parsed) => { cfg.units = parsed }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    match env_var("WXNOW_THEME") {
+        Option.Some(t) => { if !t.is_empty() { cfg.theme = t } }
+        Option.None => {}
+    }
+    match env_var("WXNOW_PRIMARY") {
+        Option.Some(p) => { if !p.is_empty() { cfg.primary = p } }
+        Option.None => {}
+    }
+    match env_var("WXNOW_CONTACT") {
+        Option.Some(c) => { if !c.is_empty() { cfg.contact = c } }
+        Option.None => {}
+    }
+    match env_var("XDG_CACHE_HOME") {
+        Option.Some(x) => {
+            if !x.is_empty() { cfg.cache_dir = Option.Some("${x}/wxnow/http") }
+        }
+        Option.None => {}
+    }
+    match cfg.cache_dir.clone() {
+        Option.None => {
+            match env_var("HOME") {
+                Option.Some(h) => {
+                    if !h.is_empty() { cfg.cache_dir = Option.Some("${h}/.cache/wxnow/http") }
+                }
+                Option.None => {}
+            }
+        }
+        Option.Some(_) => {}
+    }
+    let key_ids: [str] = ["openweather", "visualcrossing", "weatherapi", "tomorrow", "accuweather", "pirate", "airnow", "lightning"]
+    for kid in key_ids {
+        let up: str = std.text.upper(kid.clone())
+        let envv: Option<str> = match env_var("WXNOW_${up}_KEY".clone()) {
+            Option.Some(v) => Option.Some(v),
+            Option.None => env_var("${up}_API_KEY".clone()),
+        }
+        match envv {
+            Option.Some(v) => {
+                if !v.is_empty() { cfg = cfg_keys_set(move cfg, kid.clone(), v) }
+            }
+            Option.None => {}
+        }
+    }
+    cfg
+}
+
+pub fn toml_str(s: str) -> str {
+    let esc: str = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"${esc}\""
+}
+
+fn fmt_threshold(v: Option<f64>) -> str {
+    match v {
+        Option.Some(x) => fmt_f64_local(x),
+        Option.None => "false",
+    }
+}
+
+// Rewrite the config file from the known fields, like Python save_config
+// (unknown keys are dropped — same as the Python build).
+fn managed_config_entries(cfg: Config) -> Vec<(str, str, Option<str>)> {
+    let out: Vec<(str, str, Option<str>)> = []
+    out.push(("general", "units", Option.Some(toml_str(wxnow.core.Units.name(cfg.units)))))
+    out.push(("general", "refresh_secs", Option.Some("${cfg.refresh_secs}".clone())))
+    out.push(("general", "reduced_motion", Option.Some(if cfg.reduced_motion { "true" } else { "false" })))
+    out.push(("general", "contact", Option.Some(toml_str(cfg.contact.clone()))))
+    let default_s: str = match cfg.default_location.clone() {
+        Option.Some(d) => toml_str(d.clone()),
+        Option.None => "\"\"",
+    }
+    out.push(("location", "default", Option.Some(default_s)))
+    let favs: Vec<str> = []
+    for f in cfg.favorites.clone() {
+        favs.push(toml_str(f.clone()))
+    }
+    out.push(("location", "favorites", Option.Some("[${std.text.join(favs.clone(), ", ")}]".clone())))
+    out.push(("sources", "primary", Option.Some(toml_str(cfg.primary.clone()))))
+    let enabled_s: Vec<str> = []
+    for e in cfg.enabled.clone() {
+        enabled_s.push(toml_str(e.clone()))
+    }
+    out.push(("sources", "enabled", Option.Some("[${std.text.join(enabled_s.clone(), ", ")}]".clone())))
+    if cfg.keys.is_empty() {
+        out.push(("sources", "keys", Option.None))
+    } else {
+        let parts: Vec<str> = []
+        for (k2, v2) in cfg.keys.clone() {
+            parts.push("${k2} = ${toml_str(v2.clone())}")
+        }
+        out.push(("sources", "keys", Option.Some("{ ${std.text.join(parts.clone(), ", ")} }".clone())))
+    }
+    let fill_parts: Vec<str> = []
+    if !cfg.fill_aqi.is_empty() { fill_parts.push("aqi = ${toml_str(cfg.fill_aqi.clone())}") }
+    if !cfg.fill_uv.is_empty() { fill_parts.push("uv = ${toml_str(cfg.fill_uv.clone())}") }
+    if fill_parts.is_empty() {
+        out.push(("sources", "fill", Option.None))
+    } else {
+        out.push(("sources", "fill", Option.Some("{ ${std.text.join(fill_parts.clone(), ", ")} }".clone())))
+    }
+    out.push(("display", "theme", Option.Some(toml_str(cfg.theme.clone()))))
+    out.push(("display", "hero", Option.Some(toml_str(cfg.hero.clone()))))
+    out.push(("display", "preset", Option.Some(toml_str(cfg.preset.clone()))))
+    out.push(("display", "line", Option.Some(toml_str(cfg.line_format.clone()))))
+    out.push(("display", "show_raw", Option.Some(if cfg.show_raw { "true" } else { "false" })))
+    out.push(("notify", "gust_kt", Option.Some(fmt_threshold(cfg.notify_gust_kt))))
+    out.push(("notify", "aqi", Option.Some(fmt_threshold(cfg.notify_aqi))))
+    let severity_s: str = match cfg.notify_alert_severity.clone() {
+        Option.Some(sv) => toml_str(sv.clone()),
+        Option.None => "false",
+    }
+    out.push(("notify", "alert_severity", Option.Some(severity_s)))
+    out.push(("notify", "lightning", Option.Some(if cfg.notify_lightning { "true" } else { "false" })))
+    out
+}
+
+fn managed_lookup(entries: Vec<(str, str, Option<str>)>, section: str, key: str) -> Option<Option<str>> {
+    for (sec, k2, v) in entries.clone() {
+        if sec == section && k2 == key { return Option.Some(v.clone()) }
+    }
+    Option.None
+}
+
+// Lossless save (Rust parity): patch managed keys in place and preserve
+// every other line — unknown sections, unknown keys, and comments all
+// survive. Managed keys that are missing are appended at the end of
+// their section; missing sections are appended at EOF.
+pub fn save_config(cfg: Config) -> () needs { std.sys.Fs } {
+    let path: str = match cfg.path.clone() {
+        Option.Some(p) => p,
+        Option.None => { return () }
+    }
+    let parent_try: Option<str> = try { Option.Some(std.path.parent(path.clone())?) } catch { _ => Option.None }
+    match parent_try {
+        Option.Some(parent) => {
+            let _m: bool = try { std.sys.Fs.make_dir_all(parent.clone())?; true } catch { _ => false }
+        }
+        Option.None => {}
+    }
+    let existing: str = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+    let entries: Vec<(str, str, Option<str>)> = managed_config_entries(cfg.clone())
+    let out_lines: Vec<str> = []
+    let seen: Vec<(str, str)> = []
+    let section: str = ""
+    for raw_line in existing.lines() {
+        let line: str = raw_line.clone()
+        let trimmed: str = line.trim().clone()
+        if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 2u64 {
+            section = slice_str(trimmed.clone(), 1u64, trimmed.len() - 1u64).trim().clone()
+            out_lines.push(raw_line.clone())
+            continue
+        }
+        let replaced: bool = false
+        if !section.is_empty() && !trimmed.starts_with("#") {
+            match find_ch(trimmed.clone(), "=") {
+                Option.Some(eq) => {
+                    let key: str = slice_str(trimmed.clone(), 0u64, eq).trim().clone()
+                    match managed_lookup(entries.clone(), section.clone(), key.clone()) {
+                        Option.Some(managed_val) => {
+                            seen.push((section.clone(), key.clone()))
+                            match managed_val.clone() {
+                                Option.Some(v) => {
+                                    let lead_len: u64 = line.len() - line.trim_start().len()
+                                    let prefix: str = slice_str(line.clone(), 0u64, lead_len)
+                                    out_lines.push("${prefix}${key} = ${v}".clone())
+                                }
+                                Option.None => {}
+                            }
+                            replaced = true
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        if !replaced {
+            out_lines.push(raw_line.clone())
+        }
+    }
+    for (sec, key, val_opt) in entries.clone() {
+        if seen.contains((sec.clone(), key.clone())) { continue }
+        match val_opt.clone() {
+            Option.None => {}
+            Option.Some(v) => {
+                // find section header in out_lines
+                let header_idx: i64 = -1i64
+                let cur_sec: str = ""
+                let li: u64 = 0u64
+                while li < out_lines.len() {
+                    let t: str = out_lines[li].trim().clone()
+                    if t.starts_with("[") && t.ends_with("]") && t.len() >= 2u64 {
+                        cur_sec = slice_str(t.clone(), 1u64, t.len() - 1u64).trim().clone()
+                        if cur_sec == sec { header_idx = li.to_i64() }
+                    }
+                    li += 1u64
+                }
+                if header_idx >= 0i64 {
+                    let insert_at: u64 = (header_idx + 1i64).to_u64()
+                    while insert_at < out_lines.len() {
+                        let t2: str = out_lines[insert_at].trim().clone()
+                        if t2.starts_with("[") && t2.ends_with("]") { break }
+                        insert_at += 1u64
+                    }
+                    while insert_at > (header_idx + 1i64).to_u64() && out_lines[insert_at - 1u64].trim().is_empty() {
+                        insert_at -= 1u64
+                    }
+                    let _ins: bool = try { out_lines.insert(insert_at, "${key} = ${v}".clone())?; true } catch { _ => false }
+                } else {
+                    if !out_lines.is_empty() {
+                        out_lines.push("")
+                    }
+                    out_lines.push("[${sec}]".clone())
+                    out_lines.push("${key} = ${v}".clone())
+                }
+                seen.push((sec.clone(), key.clone()))
+            }
+        }
+    }
+    let text: str = ""
+    for l in out_lines.clone() {
+        text.push(l.clone())
+        text.push("
+")
+    }
+    let _w: bool = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(text.clone()))?; true } catch { _ => false }
+}
+
+pub fn pal_from_cfg(cfg: Config) -> wxnow.core.OmarchyPal {
+    if cfg.pal_fg == 0u32 && cfg.pal_accent == 0u32 {
+        return wxnow.core.OmarchyPal {}
+    }
+    wxnow.core.OmarchyPal {
+        light: cfg.pal_light,
+        fg: cfg.pal_fg,
+        bg: cfg.pal_bg,
+        accent: cfg.pal_accent,
+        muted: cfg.pal_muted,
+        urgent: cfg.pal_urgent,
+        green: cfg.pal_green,
+        yellow: cfg.pal_yellow,
+        cyan: cfg.pal_cyan,
+    }
+}
+
+fn apply_config_text(mut cfg: Config, text: str) {
+    let section: str = ""
+    for raw_line in text.lines() {
+        let line: str = raw_line.trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[") && line.ends_with("]") {
+            let slen: u64 = line.len()
+            section = slice_str(line.clone(), 1u64, slen - 1u64).trim().clone()
+            continue
+        }
+        match find_ch(line.clone(), "=") {
+            Option.None => {}
+            Option.Some(eq) => {
+                let key: str = slice_str(line.clone(), 0u64, eq).trim().clone()
+                let val_raw: str = slice_from_str(line.clone(), eq + 1u64)
+                if section == "general" {
+                    if key == "units" {
+                        match wxnow.core.Units.parse(toml_string_value(val_raw.clone())) {
+                            Option.Some(u) => { cfg.units = u }
+                            Option.None => {}
+                        }
+                    } else if key == "contact" {
+                        let v: str = toml_string_value(val_raw.clone())
+                        if !v.is_empty() { cfg.contact = v }
+                    } else if key == "refresh_secs" {
+                        let parsed_n: Option<i64> = try { Option.Some(std.num.parse_i64(toml_string_value(val_raw.clone()))?) } catch { _ => Option.None }
+                        match parsed_n {
+                            Option.Some(n) => { cfg.refresh_secs = n }
+                            Option.None => {}
+                        }
+                    } else if key == "reduced_motion" {
+                        match toml_bool_value(val_raw.clone()) {
+                            Option.Some(b) => { cfg.reduced_motion = b }
+                            Option.None => {}
+                        }
+                    }
+                } else if section == "location" {
+                    if key == "default" {
+                        let v2: str = toml_string_value(val_raw.clone())
+                        if !v2.is_empty() { cfg.default_location = Option.Some(v2) }
+                    } else if key == "favorites" {
+                        let items: Vec<str> = quoted_strings_in(val_raw.clone())
+                        if !items.is_empty() { cfg.favorites = items }
+                    }
+                } else if section == "sources" {
+                    if key == "primary" {
+                        let v3: str = toml_string_value(val_raw.clone())
+                        if !v3.is_empty() { cfg.primary = v3 }
+                    } else if key == "enabled" {
+                        let items2: Vec<str> = quoted_strings_in(val_raw.clone())
+                        if !items2.is_empty() { cfg.enabled = items2 }
+                    } else if key == "fill" {
+                        match inline_kv(val_raw.clone(), "aqi") {
+                            Option.Some(fv) => { if !fv.is_empty() { cfg.fill_aqi = fv } }
+                            Option.None => {}
+                        }
+                        match inline_kv(val_raw.clone(), "uv") {
+                            Option.Some(fv2) => { if !fv2.is_empty() { cfg.fill_uv = fv2 } }
+                            Option.None => {}
+                        }
+                    } else if key == "keys" {
+                        for (kk, vv) in inline_pairs(val_raw.clone()) {
+                            cfg = cfg_keys_set(move cfg, kk.clone(), vv.clone())
+                        }
+                    }
+                } else if section == "notify" {
+                    if key == "gust_kt" {
+                        let (is_set, thr): (bool, Option<f64>) = toml_threshold(val_raw.clone())
+                        if is_set { cfg.notify_gust_kt = thr }
+                    } else if key == "aqi" {
+                        let (is_set2, thr2): (bool, Option<f64>) = toml_threshold(val_raw.clone())
+                        if is_set2 { cfg.notify_aqi = thr2 }
+                    } else if key == "alert_severity" {
+                        let sv: str = std.text.lower(toml_string_value(val_raw.clone()))
+                        if sv == "false" || sv == "none" || sv == "off" || sv.is_empty() {
+                            cfg.notify_alert_severity = Option.None
+                        } else {
+                            cfg.notify_alert_severity = Option.Some(sv.clone())
+                        }
+                    } else if key == "lightning" {
+                        match toml_bool_value(val_raw.clone()) {
+                            Option.Some(b) => { cfg.notify_lightning = b }
+                            Option.None => {}
+                        }
+                    }
+                } else if section == "display" {
+                    if key == "theme" {
+                        let v4: str = toml_string_value(val_raw.clone())
+                        if !v4.is_empty() { cfg.theme = v4 }
+                    } else if key == "preset" {
+                        let v5: str = toml_string_value(val_raw.clone())
+                        if !v5.is_empty() { cfg.preset = v5 }
+                    } else if key == "line" {
+                        let v6: str = toml_string_value(val_raw.clone())
+                        if !v6.is_empty() { cfg.line_format = v6 }
+                    } else if key == "hero" {
+                        let v7: str = toml_string_value(val_raw.clone())
+                        if !v7.is_empty() { cfg.hero = v7 }
+                    } else if key == "show_raw" {
+                        match toml_bool_value(val_raw.clone()) {
+                            Option.Some(b) => { cfg.show_raw = b }
+                            Option.None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub const SAMPLE_CONFIG: str = r#"# wxnow — observation console
+[general]
+units = "metric"          # or imperial, aviation
+refresh_secs = 120
+reduced_motion = false
+contact = "you@example.com"
+
+[location]
+default = "KTUL"
+favorites = ["KTUL", "KBOS"]
+
+[sources]
+primary = "metar"
+enabled = ["nws", "nws-alerts", "metar", "open-meteo", "open-meteo-aq", "radar", "tides", "buoy", "sigmet", "airnow", "lightning"]
+fill = { aqi = "open-meteo-aq", uv = "open-meteo-aq" }
+# keys = { airnow = "…", lightning = "client_id:client_secret" }
+
+[display]
+theme = "auto"            # auto | night | day | high-contrast | colorblind | mono
+hero = "gauges"
+preset = "default"        # default | aviation | marine | fire | running
+line = "plain"            # plain | waybar | tmux
+show_raw = true
+
+[notify]
+gust_kt = 40               # false disables gust notifications
+aqi = 150                  # false disables AQI notifications
+alert_severity = "severe"
+lightning = false
+"#
+
+// ---- HTTP + JSON helpers ----
+
+// HTTP fetch + disk cache live in cache.blood (same namespace).
+
+pub fn parse_json_text(text: str) -> Option<std.json.Value> {
+    let r: Option<std.json.Value> = try { Option.Some(std.json.Value.parse_bytes(std.bytes.of_str(text))?) } catch { _ => Option.None }
+    r
+}
+
+pub fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r: Option<std.json.Value> = try { Option.Some(v.get(key)?) } catch { _ => Option.None }
+    r
+}
+
+pub fn jat(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    let r: Option<std.json.Value> = try { Option.Some(v.at(i)?) } catch { _ => Option.None }
+    r
+}
+
+pub fn jf(v: std.json.Value, key: str) -> Option<f64> {
+    match jget(v, key) {
+        Option.Some(child) => child.as_f64(),
+        Option.None => Option.None,
+    }
+}
+
+pub fn js(v: std.json.Value, key: str) -> Option<str> {
+    match jget(v, key) {
+        Option.Some(child) => child.as_str(),
+        Option.None => Option.None,
+    }
+}
+
+pub fn jf_str_num(v: std.json.Value, key: str) -> Option<f64> {
+    match jf(v, key) {
+        Option.Some(x) => Option.Some(x),
+        Option.None => {
+            match js(v, key) {
+                Option.Some(s) => {
+                    let r: Option<f64> = try { Option.Some(std.num.parse_f64(s)?) } catch { _ => Option.None }
+                    r
+                }
+                Option.None => Option.None,
+            }
+        }
+    }
+}
+
+// NWS quantity: number, or {"value": number}
+pub fn jqv(v: Option<std.json.Value>) -> Option<f64> {
+    match v {
+        Option.None => Option.None,
+        Option.Some(child) => {
+            match child.as_f64() {
+                Option.Some(x) => Option.Some(x),
+                Option.None => {
+                    match jget(child, "value") {
+                        Option.Some(inner) => inner.as_f64(),
+                        Option.None => Option.None,
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn jqf(v: std.json.Value, key: str) -> Option<f64> { jqv(jget(v, key)) }
+
+pub fn parse_epoch_rfc(s: str) -> Option<i64> {
+    let r: Option<std.time.Timestamp> = try { Option.Some(std.time.parse_rfc3339(s)?) } catch { _ => Option.None }
+    match r {
+        Option.Some(ts) => Option.Some(ts.ns / 1000000000i64),
+        Option.None => Option.None,
+    }
+}
+
+pub fn parse_epoch_naive(s: str) -> Option<i64> {
+    match parse_epoch_rfc(s.clone()) {
+        Option.Some(e) => Option.Some(e),
+        Option.None => {
+            if s.len() == 16u64 {
+                parse_epoch_rfc("${s}:00Z")
+            } else {
+                parse_epoch_rfc("${s}Z")
+            }
+        }
+    }
+}
+
+pub fn fmt4(x: f64) -> str { std.text.fmt_f64_fixed_ties_even(x, 4u64) }
+
+pub fn pct_encode(s: str) -> str {
+    let out: str = ""
+    let hex: [str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+    for c in s.chars() {
+        let unreserved: bool = (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) || c == 45u32 || c == 95u32 || c == 46u32 || c == 126u32
+        if unreserved {
+            out.push_scalar(c)
+        } else {
+            // UTF-8 encode the codepoint, percent-escape each byte
+            let bytes: Vec<u8> = utf8_bytes(c)
+            for b in bytes {
+                out.push("%${hex[(b / 16u8).to_u64()]}${hex[(b % 16u8).to_u64()]}")
+            }
+        }
+    }
+    out
+}
+
+fn utf8_bytes(c: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if c < 128u32 {
+        out.push(c.to_u8())
+    } else if c < 2048u32 {
+        out.push((192u32 + c / 64u32).to_u8())
+        out.push((128u32 + c % 64u32).to_u8())
+    } else if c < 65536u32 {
+        out.push((224u32 + c / 4096u32).to_u8())
+        out.push((128u32 + (c / 64u32) % 64u32).to_u8())
+        out.push((128u32 + c % 64u32).to_u8())
+    } else {
+        out.push((240u32 + c / 262144u32).to_u8())
+        out.push((128u32 + (c / 4096u32) % 64u32).to_u8())
+        out.push((128u32 + (c / 64u32) % 64u32).to_u8())
+        out.push((128u32 + c % 64u32).to_u8())
+    }
+    out
+}
+
+pub fn now_epoch() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000i64
+}
+
+// ---- Geo ----
+
+fn is_alpha_str(s: str) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() {
+        if !((c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)) { return false }
+    }
+    true
+}
+
+fn float_token_ok(s: str) -> bool {
+    if s.is_empty() { return false }
+    let r: Option<f64> = try { Option.Some(std.num.parse_f64(s)?) } catch { _ => Option.None }
+    match r {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+}
+
+pub fn parse_coords(q: str) -> Option<(f64, f64)> {
+    let t: str = q.trim().clone()
+    let swapped: str = t.replace(",", " ")
+    let parts: Vec<str> = []
+    for tok in swapped.split(" ") {
+        let tt: str = tok.trim().clone()
+        if !tt.is_empty() { parts.push(tt) }
+    }
+    // tabs too
+    if parts.len() == 1u64 && parts[0u64].contains("\t") {
+        let p2: Vec<str> = []
+        for tok2 in parts[0u64].split("\t") {
+            let tt2: str = tok2.trim().clone()
+            if !tt2.is_empty() { p2.push(tt2) }
+        }
+        parts = p2
+    }
+    if parts.len() != 2u64 { return Option.None }
+    if !float_token_ok(parts[0u64].clone()) || !float_token_ok(parts[1u64].clone()) { return Option.None }
+    let a: Option<f64> = try { Option.Some(std.num.parse_f64(parts[0u64].clone())?) } catch { _ => Option.None }
+    let b: Option<f64> = try { Option.Some(std.num.parse_f64(parts[1u64].clone())?) } catch { _ => Option.None }
+    match (a, b) {
+        (Option.Some(lat), Option.Some(lon)) => {
+            if lat.abs() > 90.0 || lon.abs() > 180.0 { Option.None }
+            else { Option.Some((lat, lon)) }
+        }
+        _ => Option.None,
+    }
+}
+
+pub fn classify(query: str) -> str {
+    let q: str = query.trim().clone()
+    if q.is_empty() { return "empty" }
+    match parse_coords(q.clone()) {
+        Option.Some(_) => { return "coords" }
+        Option.None => {}
+    }
+    // ZIP: 5 digits or 5-4
+    let zip_ok: bool = (q.len() == 5u64 && all_digit_chars(q.clone())) || (q.len() == 10u64 && q.byte(5u64) == 45u8 && all_digit_chars(slice_str(q.clone(), 0u64, 5u64)) && all_digit_chars(slice_from_str(q.clone(), 6u64)))
+    if zip_ok { return "zip" }
+    if q.len() == 4u64 && is_alpha_str(q.clone()) { return "icao" }
+    if q.len() == 3u64 && is_alpha_str(q.clone()) { return "iata" }
+    if q.len() > 100u64 { return "invalid" }
+    for c in q.chars() {
+        let okc: bool = (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) || c == 32u32 || c == 44u32 || c == 46u32 || c == 39u32 || c == 45u32 || c == 40u32 || c == 41u32
+        if !okc { return "invalid" }
+    }
+    "place"
+}
+
+fn all_digit_chars(s: str) -> bool {
+    if s.is_empty() { return false }
+    let j: u64 = 0u64
+    while j < s.len() {
+        let b: u8 = s.byte(j)
+        if b < 48u8 || b > 57u8 { return false }
+        j += 1u64
+    }
+    true
+}
+
+pub struct PlaceHit {
+    pub name: str = "",
+    pub lat: f64 = 0.0,
+    pub lon: f64 = 0.0,
+    pub extra: str = "",
+}
+
+fn title_case(s: str) -> str {
+    let out: str = ""
+    let prev_letter: bool = false
+    for c in s.chars() {
+        let is_letter: bool = (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
+        if is_letter {
+            if prev_letter {
+                out.push_scalar(lower_cp(c))
+            } else {
+                out.push_scalar(upper_cp(c))
+            }
+            prev_letter = true
+        } else {
+            out.push_scalar(c)
+            prev_letter = false
+        }
+    }
+    out
+}
+
+fn upper_cp(c: u32) -> u32 {
+    if c >= 97u32 && c <= 122u32 { c - 32u32 } else { c }
+}
+
+fn lower_cp(c: u32) -> u32 {
+    if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+}
+
+fn airport_row(code: str, cfg: Config) -> Result<Option<std.json.Value>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let url: str = "https://aviationweather.gov/api/data/airport?ids=${std.text.upper(code)}&format=json"
+    let _geo_stale: bool = false
+    match get_json(url, 86400i64, cfg, mut _geo_stale) {
+        Result.Err(e) => Result.Err(e),
+        Result.Ok(body_opt) => {
+            match body_opt {
+                Option.None => Result.Ok(Option.None),
+                Option.Some(body) => {
+                    if body.is_array() {
+                        if body.len() > 0u64 {
+                            match jat(body.clone(), 0u64) {
+                                Option.Some(row) => Result.Ok(Option.Some(row)),
+                                Option.None => Result.Ok(Option.None),
+                            }
+                        } else {
+                            Result.Ok(Option.None)
+                        }
+                    } else {
+                        match js(body.clone(), "icaoId") {
+                            Option.Some(_) => Result.Ok(Option.Some(body)),
+                            Option.None => Result.Ok(Option.None),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn pin_from_airport(row: std.json.Value, query: str) -> Option<wxnow.core.Pin> {
+    let lat: Option<f64> = jf_str_num(row.clone(), "lat")
+    let lon: Option<f64> = jf_str_num(row.clone(), "lon")
+    match (lat, lon) {
+        (Option.Some(la), Option.Some(lo)) => {
+            let icao: str = match js(row.clone(), "icaoId") {
+                Option.Some(s) => s,
+                Option.None => std.text.upper(query.clone()),
+            }
+            let raw_name: str = match js(row.clone(), "name") {
+                Option.Some(s) => s.trim().clone(),
+                Option.None => icao.clone(),
+            }
+            let state: str = (js(row.clone(), "state") ?? "").trim().clone()
+            let country: str = (js(row.clone(), "country") ?? "").trim().clone()
+            let pretty: str = if raw_name == std.text.upper(raw_name.clone()) { title_case(raw_name.clone()) } else { raw_name.clone() }
+            let pretty2: str = pretty
+            if !state.is_empty() && country == "US" {
+                pretty2 = "${pretty}, ${state}"
+            } else if !country.is_empty() && country != "US" {
+                pretty2 = "${pretty}, ${country}"
+            }
+            let region_name: str = if !state.is_empty() { state.clone() } else { country.clone() }
+            Option.Some(wxnow.core.Pin {
+                query: query.trim().clone(),
+                name: "${icao} · ${pretty2}",
+                lat: la,
+                lon: lo,
+                elevation_m: jf_str_num(row.clone(), "elev"),
+                resolver: if query.trim().len() == 4u64 { "icao" } else { "iata" },
+                region_name: if region_name.is_empty() { Option.None } else { Option.Some(region_name) },
+            })
+        }
+        _ => Option.None,
+    }
+}
+
+pub fn nominatim_search(q: str, cfg: Config, limit: u64) -> Result<Vec<PlaceHit>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let url: str = "https://nominatim.openstreetmap.org/search?q=${pct_encode(q.clone())}&format=json&limit=${limit}&addressdetails=1"
+    let _geo_stale: bool = false
+    match get_json(url, 604800i64, cfg, mut _geo_stale) {
+        Result.Err(e) => Result.Err(e),
+        Result.Ok(body_opt) => {
+            let hits: Vec<PlaceHit> = []
+            match body_opt {
+                Option.None => Result.Ok(hits),
+                Option.Some(body) => {
+                    if body.is_array() {
+                        let i: u64 = 0u64
+                        while i < body.len() {
+                            match jat(body.clone(), i) {
+                                Option.Some(item) => {
+                                    let lat: Option<f64> = jf_str_num(item.clone(), "lat")
+                                    let lon: Option<f64> = jf_str_num(item.clone(), "lon")
+                                    match (lat, lon) {
+                                        (Option.Some(la), Option.Some(lo)) => {
+                                            let display: str = js(item.clone(), "display_name") ?? q.clone()
+                                            let name: str = ""
+                                            match jget(item.clone(), "address") {
+                                                Option.Some(addr) => {
+                                                    let city: str = js(addr.clone(), "city") ?? js(addr.clone(), "town") ?? js(addr.clone(), "village") ?? js(addr.clone(), "hamlet") ?? ""
+                                                    let state2: str = js(addr.clone(), "state") ?? js(addr.clone(), "region") ?? ""
+                                                    let cc: str = std.text.upper(js(addr.clone(), "country_code") ?? "")
+                                                    if !city.is_empty() && !state2.is_empty() && cc == "US" {
+                                                        name = "${city}, ${state2}"
+                                                    } else if !city.is_empty() && !cc.is_empty() {
+                                                        name = "${city}, ${cc}"
+                                                    } else {
+                                                        let first: Vec<str> = display.split(",")
+                                                        name = if first.is_empty() { q.clone() } else { first[0u64].trim().clone() }
+                                                        if !state2.is_empty() { name = "${name}, ${state2}" }
+                                                    }
+                                                }
+                                                Option.None => {
+                                                    let first2: Vec<str> = display.split(",")
+                                                    name = if first2.is_empty() { q.clone() } else { first2[0u64].trim().clone() }
+                                                }
+                                            }
+                                            hits.push(PlaceHit { name: name, lat: la, lon: lo, extra: display })
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                            i += 1u64
+                        }
+                    }
+                    Result.Ok(hits)
+                }
+            }
+        }
+    }
+}
+
+fn ip_guess(cfg: Config) -> Option<wxnow.core.Pin> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let _geo_stale: bool = false
+    match get_json("https://ipapi.co/json/", 86400i64, cfg, mut _geo_stale) {
+        Result.Ok(Option.Some(body)) => {
+            match jf(body.clone(), "latitude") {
+                Option.Some(la) => {
+                    match jf(body.clone(), "longitude") {
+                        Option.Some(lo) => {
+                            let city: str = js(body.clone(), "city") ?? "IP location"
+                            let region_s: str = js(body.clone(), "region") ?? js(body.clone(), "region_code") ?? ""
+                            let name: str = city.clone()
+                            if !region_s.is_empty() {
+                                name = if name.is_empty() { region_s.clone() } else { "${city}, ${region_s}" }
+                            }
+                            return Option.Some(wxnow.core.Pin {
+                                query: "ip",
+                                name: "${name} (IP guess)",
+                                lat: la,
+                                lon: lo,
+                                timezone: js(body.clone(), "timezone"),
+                                resolver: "ip",
+                                guessed: true,
+                                region_name: if region_s.is_empty() { Option.None } else { Option.Some(region_s) },
+                            })
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        _ => {}
+    }
+    match get_json("https://ip-api.com/json/", 86400i64, cfg, mut _geo_stale) {
+        Result.Ok(Option.Some(body2)) => {
+            let la2: Option<f64> = match jf(body2.clone(), "lat") {
+                Option.Some(v) => Option.Some(v),
+                Option.None => jf_str_num(body2.clone(), "lat"),
+            }
+            let lo2: Option<f64> = match jf(body2.clone(), "lon") {
+                Option.Some(v) => Option.Some(v),
+                Option.None => jf_str_num(body2.clone(), "lon"),
+            }
+            match (la2, lo2) {
+                (Option.Some(la), Option.Some(lo)) => {
+                    let city2: str = js(body2.clone(), "city") ?? "IP location"
+                    let region2: str = js(body2.clone(), "regionName") ?? js(body2.clone(), "region") ?? ""
+                    let name2: str = city2.clone()
+                    if !region2.is_empty() {
+                        name2 = if name2.is_empty() { region2.clone() } else { "${city2}, ${region2}" }
+                    }
+                    Option.Some(wxnow.core.Pin {
+                        query: "ip",
+                        name: "${name2} (IP guess)",
+                        lat: la,
+                        lon: lo,
+                        timezone: js(body2.clone(), "timezone"),
+                        resolver: "ip",
+                        guessed: true,
+                        region_name: if region2.is_empty() { Option.None } else { Option.Some(region2) },
+                    })
+                }
+                _ => Option.None,
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+pub fn resolve_pin(query: Option<str>, cfg: Config) -> Result<wxnow.core.Pin, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let q_opt: Option<str> = match query {
+        Option.Some(q) => Option.Some(q.trim().clone()),
+        Option.None => Option.None,
+    }
+    let q: str = match q_opt {
+        Option.Some(s) => s,
+        Option.None => "",
+    }
+    if q.is_empty() {
+        match ip_guess(cfg) {
+            Option.Some(pin) => { return Result.Ok(pin) }
+            Option.None => { return Result.Err("No location. Pass a place, ICAO, or lat,lon.") }
+        }
+    }
+    let kind: str = classify(q.clone())
+    if kind == "invalid" {
+        return Result.Err("Invalid location query: ${q}".clone())
+    }
+    if kind == "coords" {
+        match parse_coords(q.clone()) {
+            Option.Some(coords) => {
+                let (lat, lon): (f64, f64) = coords
+                return Result.Ok(wxnow.core.Pin {
+                    query: q.clone(),
+                    name: "${std.text.fmt_f64_fixed_ties_even(lat, 3u64)}, ${std.text.fmt_f64_fixed_ties_even(lon, 3u64)}",
+                    lat: lat,
+                    lon: lon,
+                    resolver: "coords",
+                })
+            }
+            Option.None => { return Result.Err("Invalid coordinates: ${q}".clone()) }
+        }
+    }
+    if kind == "icao" {
+        match airport_row(q.clone(), cfg) {
+            Result.Err(e) => { return Result.Err(e) }
+            Result.Ok(row_opt) => {
+                match row_opt {
+                    Option.Some(row) => {
+                        match pin_from_airport(row.clone(), q.clone()) {
+                            Option.Some(pin) => { return Result.Ok(pin) }
+                            Option.None => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+                return Result.Err("Could not resolve location \"${q}\" — no airport found for ICAO \"${std.text.upper(q.clone())}\"".clone())
+            }
+        }
+    }
+    if kind == "iata" {
+        match airport_row(q.clone(), cfg) {
+            Result.Err(e) => { return Result.Err(e) }
+            Result.Ok(row_opt) => {
+                let row_found: Option<std.json.Value> = row_opt
+                if row_found is Option.None {
+                    match airport_row("K${std.text.upper(q.clone())}", cfg) {
+                        Result.Err(e2) => { return Result.Err(e2) }
+                        Result.Ok(r2) => { row_found = r2 }
+                    }
+                }
+                match row_found {
+                    Option.Some(row) => {
+                        match pin_from_airport(row.clone(), q.clone()) {
+                            Option.Some(pin) => { return Result.Ok(pin) }
+                            Option.None => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        match nominatim_search(q.clone(), cfg, 1u64) {
+            Result.Err(e3) => { return Result.Err(e3) }
+            Result.Ok(hits) => {
+                if !hits.is_empty() {
+                    let h: PlaceHit = hits[0u64].clone()
+                    return Result.Ok(wxnow.core.Pin { query: q.clone(), name: h.name, lat: h.lat, lon: h.lon, resolver: "nominatim" })
+                }
+            }
+        }
+        return Result.Err("Could not resolve location \"${q}\" — no airport found for IATA \"${std.text.upper(q.clone())}\"".clone())
+    }
+    // zip / place
+    match nominatim_search(q.clone(), cfg, 1u64) {
+        Result.Err(e4) => Result.Err(e4),
+        Result.Ok(hits2) => {
+            if hits2.is_empty() {
+                Result.Err("Could not resolve location \"${q}\"".clone())
+            } else {
+                let h2: PlaceHit = hits2[0u64].clone()
+                Result.Ok(wxnow.core.Pin { query: q.clone(), name: h2.name, lat: h2.lat, lon: h2.lon, resolver: "nominatim" })
+            }
+        }
+    }
+}
+
+// ---- Engine helpers ----
+
+pub const NEAR_KM: f64 = 40.0
+pub const FAR_KM: f64 = 80.0
+
+fn is_explicit_station(o: wxnow.core.Observation, pin: wxnow.core.Pin) -> bool {
+    match pin.locked_station {
+        Option.Some(locked) => {
+            match o.station {
+                Option.Some(st) => { return std.text.upper(st.id.clone()) == std.text.upper(locked.trim().clone()) }
+                Option.None => { return false }
+            }
+        }
+        Option.None => {}
+    }
+    pin.resolver == "icao" || pin.resolver == "iata"
+}
+
+fn usable(o: wxnow.core.Observation, pin: wxnow.core.Pin) -> bool {
+    if o.error is Option.Some(_) { return false }
+    if o.temperature_c is Option.None { return false }
+    if o.kind == "nowcast" { return true }
+    match o.distance_km {
+        Option.Some(d) => {
+            if d > NEAR_KM {
+                if d <= FAR_KM && is_explicit_station(o, pin) { return true }
+                return false
+            }
+            true
+        }
+        Option.None => true,
+    }
+}
+
+pub fn primary_candidate_ids(obs: Vec<wxnow.core.Observation>, pin: wxnow.core.Pin) -> Vec<str> {
+    let out: Vec<str> = []
+    for o in obs.clone() {
+        if usable(o.clone(), pin.clone()) {
+            out.push(o.source_id.clone())
+        }
+    }
+    out
+}
+
+pub fn pick_primary(obs: Vec<wxnow.core.Observation>, preferred: str, pin: wxnow.core.Pin) -> Option<str> {
+    let has_preferred: bool = false
+    let first_candidate: Option<str> = Option.None
+    let chain_hit: Option<str> = Option.None
+    let chain: [str] = ["metar", "nws", "open-meteo"]
+    for o in obs.clone() {
+        if usable(o.clone(), pin.clone()) {
+            if first_candidate is Option.None { first_candidate = Option.Some(o.source_id.clone()) }
+            if o.source_id == preferred { has_preferred = true }
+            for c in chain {
+                if o.source_id == c && chain_hit is Option.None {
+                    chain_hit = Option.Some(c.clone())
+                }
+            }
+        }
+    }
+    if has_preferred { return Option.Some(preferred.clone()) }
+    match chain_hit {
+        Option.Some(s2) => { return Option.Some(s2) }
+        Option.None => {}
+    }
+    first_candidate
+}
+
+fn field_value(o: wxnow.core.Observation, field: str) -> Option<f64> {
+    match field {
+        "temperature_c" => o.temperature_c,
+        "wind_mps" => o.wind_mps,
+        "humidity_pct" => o.humidity_pct,
+        _ => Option.None,
+    }
+}
+
+pub fn compute_spreads(obs: Vec<wxnow.core.Observation>) -> Vec<wxnow.core.Spread> {
+    let fields: [(str, f64, str)] = [("temperature_c", 2.0, "°C"), ("wind_mps", 2.57, "m/s"), ("humidity_pct", 10.0, "%")]
+    let out: Vec<wxnow.core.Spread> = []
+    let has_any_pair: bool = false
+    for (fname, _thr, _unit) in fields {
+        let count: u64 = 0u64
+        for o in obs.clone() {
+            if !o.stale && field_value(o.clone(), fname.clone()) is Option.Some(_) { count += 1u64 }
+        }
+        if count >= 2u64 { has_any_pair = true; break }
+    }
+    if !has_any_pair { return out }
+    for (fname, thr, unit) in fields {
+        let vals: Vec<(str, f64)> = []
+        for o in obs.clone() {
+            if o.stale { continue }
+            match field_value(o.clone(), fname.clone()) {
+                Option.Some(v) => { vals.push((o.source_id.clone(), v)) }
+                Option.None => {}
+            }
+        }
+        if vals.len() < 2u64 { continue }
+        let lo: f64 = vals[0u64].1
+        let hi: f64 = vals[0u64].1
+        for (_sid, v) in vals.clone() {
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        let spread: f64 = hi - lo
+        out.push(wxnow.core.Spread {
+            field: fname.clone(),
+            values: vals,
+            spread_value: spread,
+            threshold: thr,
+            unit: unit.clone(),
+            conflict: spread >= thr,
+        })
+    }
+    out
+}
+
+fn dedupe_alerts(alerts: Vec<wxnow.core.Alert>) -> Vec<wxnow.core.Alert> {
+    let out: Vec<wxnow.core.Alert> = []
+    let keys: Vec<str> = []
+    for a in alerts.clone() {
+        let key: str = if !a.id.is_empty() {
+            "id|${a.source}|${a.id}"
+        } else {
+            "content|${a.source}|${a.event}|${a.headline}|${a.severity}|${a.urgency}|${a.onset ?? -1}|${a.ends ?? -1}|${a.description}|${a.instruction ?? ""}"
+        }
+        if keys.contains(key.clone()) { continue }
+        keys.push(key)
+        out.push(a.clone())
+    }
+    out
+}
+
+fn is_precip_code(code: Option<str>) -> bool {
+    match code {
+        Option.None => false,
+        Option.Some(c) => {
+            if c.is_empty() { return false }
+            let u: str = std.text.upper(c)
+            u.contains("RA") || u.contains("SN") || u.contains("DZ") || u.contains("SG") || u.contains("IC") || u.contains("PL") || u.contains("GR") || u.contains("GS") || u.contains("UP")
+        }
+    }
+}
+
+pub fn adaptive_refresh(snap: wxnow.core.Snapshot, base: i64) -> i64 {
+    match snap.primary() {
+        Option.Some(o) => {
+            let oo: wxnow.core.Observation = o.to_owned()
+            let rate: f64 = oo.precip_rate_mmh ?? 0.0
+            let mm: f64 = oo.precip_mm ?? 0.0
+            if rate > 0.0 || mm > 0.0 || is_precip_code(oo.wx_code.clone()) { return 60i64 }
+        }
+        Option.None => {}
+    }
+    for a in snap.alerts.clone() {
+        let sev: str = std.text.lower(a.severity.clone())
+        if sev == "severe" || sev == "extreme" { return 60i64 }
+    }
+    if base > 60i64 { base } else { 60i64 }
+}
+
+// ---- METAR source ----
+
+fn pin_icao(pin: wxnow.core.Pin) -> Option<str> {
+    match pin.locked_station {
+        Option.Some(l) => {
+            if !l.trim().is_empty() { return Option.Some(std.text.upper(l.trim().clone())) }
+        }
+        Option.None => {}
+    }
+    if pin.resolver == "icao" || pin.resolver == "iata" {
+        let q: str = std.text.upper(pin.query.trim().clone())
+        if q.len() == 4u64 { return Option.Some(q) }
+        let parts: Vec<str> = pin.name.split("·")
+        if !parts.is_empty() {
+            let maybe: str = parts[0u64].trim().clone()
+            if maybe.len() == 4u64 { return Option.Some(std.text.upper(maybe)) }
+        }
+    }
+    Option.None
+}
+
+fn kt_to_mps(ktv: Option<f64>) -> Option<f64> {
+    match ktv {
+        Option.None => Option.None,
+        Option.Some(v) => Option.Some(v / wxnow.core.KT_PER_MPS),
+    }
+}
+
+fn visib_to_m(v: std.json.Value) -> Option<f64> {
+    match v.as_f64() {
+        Option.Some(x) => Option.Some(x * 1609.344),
+        Option.None => {
+            match v.as_str() {
+                Option.None => Option.None,
+                Option.Some(s0) => {
+                    let s: str = s0.trim().clone()
+                    let plus: bool = s.ends_with("+")
+                    if plus { s = slice_str(s.clone(), 0u64, s.len() - 1u64) }
+                    let r: Option<f64> = try { Option.Some(std.num.parse_f64(s.clone())?) } catch { _ => Option.None }
+                    match r {
+                        Option.None => Option.None,
+                        Option.Some(miles) => {
+                            if plus && miles >= 10.0 { Option.Some(16093.44) }
+                            else { Option.Some(miles * 1609.344) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn obs_time_of(row: std.json.Value) -> Option<i64> {
+    match jf(row.clone(), "obsTime") {
+        Option.Some(x) => Option.Some(x.to_i64()),
+        Option.None => {
+            match jf_str_num(row.clone(), "obsTime") {
+                Option.Some(x2) => Option.Some(x2.to_i64()),
+                Option.None => Option.None,
+            }
+        }
+    }
+}
+
+fn vec_at(rows: Vec<std.json.Value>, i: u64) -> Option<std.json.Value> {
+    if i < rows.len() { Option.Some(rows[i].clone()) } else { Option.None }
+}
+
+fn clouds_from_row(row: std.json.Value) -> Vec<wxnow.core.CloudLayer> {
+    let out: Vec<wxnow.core.CloudLayer> = []
+    match jget(row.clone(), "clouds") {
+        Option.Some(arr) => {
+            if arr.is_array() {
+                let i: u64 = 0u64
+                while i < arr.len() {
+                    match jat(arr.clone(), i) {
+                        Option.Some(c) => {
+                            let cover: str = std.text.upper(js(c.clone(), "cover") ?? "")
+                            let base: Option<f64> = jf(c.clone(), "base")
+                            out.push(wxnow.core.CloudLayer { cover: if cover.is_empty() { "SKC" } else { cover }, base_ft: base })
+                        }
+                        Option.None => {}
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        Option.None => {}
+    }
+    out
+}
+
+fn strip_conv_cover(cover: str) -> str {
+    let c: str = cover.clone()
+    if c.ends_with("CB") { c = slice_str(c.clone(), 0u64, c.len() - 2u64) }
+    if c.ends_with("TCU") { c = slice_str(c.clone(), 0u64, c.len() - 3u64) }
+    if c.len() > 3u64 { slice_str(c.clone(), 0u64, 3u64) } else { c }
+}
+
+fn tendency_from_press(press: Vec<wxnow.core.SeriesPoint>, parsed_change: Option<f64>, parsed_code: Option<i64>) -> (Option<str>, Option<f64>) {
+    match parsed_code {
+        Option.Some(_) => {
+            return (Option.Some(wxnow.core.pressure_tendency_label(parsed_change, parsed_code)), parsed_change)
+        }
+        Option.None => {}
+    }
+    if press.len() >= 2u64 {
+        let latest: wxnow.core.SeriesPoint = press[press.len() - 1u64].clone()
+        let target: i64 = latest.at - 10800i64
+        let best: wxnow.core.SeriesPoint = press[0u64].clone()
+        let best_dist: i64 = abs_i64(best.at - target)
+        let i: u64 = 0u64
+        while i < press.len() {
+            let p: wxnow.core.SeriesPoint = press[i].clone()
+            let d: i64 = abs_i64(p.at - target)
+            if d < best_dist { best_dist = d; best = p.clone() }
+            i += 1u64
+        }
+        let ch: f64 = latest.value - best.value
+        return (Option.Some(wxnow.core.pressure_tendency_label(Option.Some(ch), Option.None)), Option.Some(ch))
+    }
+    (Option.Some(wxnow.core.pressure_tendency_label(parsed_change, Option.None)), parsed_change)
+}
+
+fn abs_i64(x: i64) -> i64 { if x < 0i64 { -x } else { x } }
+
+fn observation_from_metar_row(row: std.json.Value, pin: wxnow.core.Pin, history: Vec<std.json.Value>, now: i64) -> wxnow.core.Observation {
+    let raw: str = js(row.clone(), "rawOb") ?? ""
+    let parsed: wxnow.metar.Metar = wxnow.metar.parse_metar(raw.clone())
+    let clouds: Vec<wxnow.core.CloudLayer> = clouds_from_row(row.clone())
+    if clouds.is_empty() {
+        for (cover, ft) in parsed.clouds.clone() {
+            clouds.push(wxnow.core.CloudLayer { cover: strip_conv_cover(cover.clone()), base_ft: i64_opt_f64(ft) })
+        }
+    }
+    let temp_c: Option<f64> = match jf(row.clone(), "temp") {
+        Option.Some(v) => Option.Some(v),
+        Option.None => parsed.temp_c,
+    }
+    let dew_c: Option<f64> = match jf(row.clone(), "dewp") {
+        Option.Some(v) => Option.Some(v),
+        Option.None => parsed.dew_c,
+    }
+    let rh: Option<f64> = match (temp_c, dew_c) {
+        (Option.Some(t), Option.Some(d)) => Option.Some(wxnow.core.rh_from_temp_dew(t, d)),
+        _ => Option.None,
+    }
+    let wind_kt: Option<f64> = match jf(row.clone(), "wspd") {
+        Option.Some(v) => Option.Some(v),
+        Option.None => parsed.wind_kt,
+    }
+    let gust_kt: Option<f64> = match jf(row.clone(), "wgst") {
+        Option.Some(v) => Option.Some(v),
+        Option.None => parsed.gust_kt,
+    }
+    let wind_dir: Option<f64> = {
+        let wdir_f: Option<f64> = jf(row.clone(), "wdir")
+        let wdir_s: Option<str> = js(row.clone(), "wdir")
+        match wdir_f {
+            Option.Some(v) => Option.Some(v),
+            Option.None => {
+                match wdir_s {
+                    Option.Some(sv) => {
+                        if sv == "VRB" || parsed.wind_vrb { i64_opt_f64(parsed.wind_dir) }
+                        else { i64_opt_f64(parsed.wind_dir) }
+                    }
+                    Option.None => i64_opt_f64(parsed.wind_dir),
+                }
+            }
+        }
+    }
+    let vis_m: Option<f64> = Option.None
+    match jget(row.clone(), "visib") {
+        Option.Some(v) => { vis_m = visib_to_m(v.clone()) }
+        Option.None => {}
+    }
+    if vis_m is Option.None { vis_m = parsed.vis_m }
+    let altim_hpa: Option<f64> = jf(row.clone(), "altim")
+    let altim_inhg: Option<f64> = parsed.altim_inhg
+    match altim_inhg {
+        Option.None => {
+            match altim_hpa {
+                Option.Some(h) => { altim_inhg = Option.Some(h * 0.0295299830714) }
+                Option.None => {}
+            }
+        }
+        Option.Some(_) => {}
+    }
+    let slp: Option<f64> = match jf(row.clone(), "slp") {
+        Option.Some(v) => Option.Some(v),
+        Option.None => parsed.slp_hpa,
+    }
+    if slp is Option.None {
+        match altim_hpa {
+            Option.Some(h) => { slp = Option.Some(h) }
+            Option.None => {}
+        }
+    }
+    let wx_some: Option<str> = match js(row.clone(), "wxString") {
+        Option.Some(s) => {
+            if s.is_empty() { parsed.wx.clone() } else { Option.Some(s) }
+        }
+        Option.None => parsed.wx.clone(),
+    }
+    let wx_text: str = match wx_some.clone() {
+        Option.Some(w) => wxnow.core.decode_metar_wx(Option.Some(w.clone())),
+        Option.None => parsed.wx_text.clone() ?? "none",
+    }
+    let condition: str = match wx_some.clone() {
+        Option.None => {
+            let row_cover: str = js(row.clone(), "cover") ?? ""
+            if clouds.is_empty() {
+                if row_cover.is_empty() || row_cover == "CLR" || row_cover == "SKC" || row_cover == "CAVOK" || parsed.cavok {
+                    "Clear"
+                } else { "—" }
+            } else {
+                let cover0: str = if clouds.is_empty() { "" } else { clouds[0u64].cover.clone() }
+                match cover0.clone() {
+                    "FEW" => "A few clouds",
+                    "SCT" => "Scattered clouds",
+                    "BKN" => "Broken clouds",
+                    "OVC" => "Overcast",
+                    other => { if other.is_empty() { "—" } else { other.clone() } }
+                }
+            }
+        }
+        Option.Some(_) => {
+            let t: str = wx_text.clone()
+            if t.is_empty() { "—" } else { capitalize_first(t) }
+        }
+    }
+    let flags: Vec<str> = parsed.flags.clone()
+    if (js(row.clone(), "metarType") ?? "") == "SPECI" && !flags.contains("SPECI") {
+        flags.push("SPECI")
+    }
+    let slat: f64 = jf_str_num(row.clone(), "lat") ?? pin.lat
+    let slon: f64 = jf_str_num(row.clone(), "lon") ?? pin.lon
+    let elev: Option<f64> = jf_str_num(row.clone(), "elev")
+    let icao: str = match js(row.clone(), "icaoId") {
+        Option.Some(s) => s,
+        Option.None => parsed.station.clone() ?? "METAR",
+    }
+    let sname: str = (js(row.clone(), "name") ?? icao.clone()).trim().clone()
+    let dist: f64 = wxnow.core.haversine_km(pin.lat, pin.lon, slat, slon)
+    let brg: Option<str> = if dist > 0.15 {
+        Option.Some(wxnow.core.compass8(Option.Some(wxnow.core.initial_bearing(pin.lat, pin.lon, slat, slon))))
+    } else { Option.None }
+    let elev_delta: Option<f64> = Option.None
+    match (elev, pin.elevation_m) {
+        (Option.Some(e), Option.Some(pe)) => { elev_delta = Option.Some(e - pe) }
+        _ => {}
+    }
+    // history newest-first (AWC order); iterate reversed for ascending series
+    let temps_rev: Vec<wxnow.core.SeriesPoint> = []
+    let press_rev: Vec<wxnow.core.SeriesPoint> = []
+    let tvals: Vec<f64> = []
+    let hi2: u64 = history.len()
+    while hi2 > 0u64 {
+        hi2 -= 1u64
+        match vec_at(history, hi2) {
+            Option.Some(hrow) => {
+                match obs_time_of(hrow.clone()) {
+                    Option.Some(at) => {
+                        match jf(hrow.clone(), "temp") {
+                            Option.Some(t) => {
+                                temps_rev.push(wxnow.core.SeriesPoint { at: at, value: t })
+                                tvals.push(t)
+                            }
+                            Option.None => {}
+                        }
+                        let slpv: Option<f64> = jf(hrow.clone(), "slp")
+                        if slpv is Option.None { slpv = jf(hrow.clone(), "altim") }
+                        match slpv {
+                            Option.Some(p) => { press_rev.push(wxnow.core.SeriesPoint { at: at, value: p }) }
+                            Option.None => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    let temps: Vec<wxnow.core.SeriesPoint> = temps_rev
+    let press: Vec<wxnow.core.SeriesPoint> = press_rev
+    let tmin: Option<f64> = Option.None
+    let tmax: Option<f64> = Option.None
+    for tv in tvals.clone() {
+        match tmin {
+            Option.None => { tmin = Option.Some(tv); tmax = Option.Some(tv) }
+            Option.Some(lo) => {
+                if tv < lo { tmin = Option.Some(tv) }
+                match tmax {
+                    Option.Some(hi3) => { if tv > hi3 { tmax = Option.Some(tv) } }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+    let (tend, tchg): (Option<str>, Option<f64>) = tendency_from_press(press.clone(), parsed.pres_change_hpa, parsed.pres_code)
+    // precip onset (newest-first walk)
+    let wx_hist: Vec<(i64, Option<str>)> = []
+    let wi: u64 = 0u64
+    while wi < history.len() {
+        match vec_at(history, wi) {
+            Option.Some(hrow) => {
+                match obs_time_of(hrow.clone()) {
+                    Option.Some(at) => {
+                        let hw: Option<str> = match js(hrow.clone(), "wxString") {
+                            Option.Some(s) => { if s.is_empty() { wxnow.metar.parse_metar(js(hrow.clone(), "rawOb") ?? "").wx } else { Option.Some(s) } }
+                            Option.None => wxnow.metar.parse_metar(js(hrow.clone(), "rawOb") ?? "").wx,
+                        }
+                        wx_hist.push((at, hw))
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+        wi += 1u64
+    }
+    let (onset_at, onset_kind): (Option<i64>, Option<str>) = wxnow.core.precip_onset(wx_hist)
+    let wb: Option<f64> = match (temp_c, rh) {
+        (Option.Some(t), Option.Some(r)) => Option.Some(wxnow.core.wetbulb_stull(t, r)),
+        _ => Option.None,
+    }
+    let (app, formula): (Option<f64>, Option<str>) = wxnow.core.apparent(temp_c, rh, kt_to_mps(wind_kt))
+    let precip_1h: Option<f64> = Option.None
+    match parsed.precip_1h_in {
+        Option.Some(pin_in) => { precip_1h = Option.Some(pin_in * 25.4) }
+        Option.None => {
+            match jf(row.clone(), "precip") {
+                Option.Some(pv) => {
+                    if pv > 20.0 { precip_1h = Option.Some(pv) } else { precip_1h = Option.Some(pv * 25.4) }
+                }
+                Option.None => {}
+            }
+        }
+    }
+    let is_auto: bool = flags.contains("AUTO") || flags.contains("AO2") || flags.contains("AO1")
+    wxnow.core.Observation {
+        source_id: "metar",
+        source_label: "METAR ${icao}",
+        kind: "observation",
+        kind_label: if is_auto { "ASOS official" } else { "METAR official" },
+        fetched_at: now,
+        observed_at: obs_time_of(row.clone()),
+        station: Option.Some(wxnow.core.Station {
+            id: icao.clone(),
+            name: sname,
+            lat: slat,
+            lon: slon,
+            elevation_m: elev,
+            kind: "asos",
+            official: true,
+            auto: is_auto,
+            provider: Option.Some("AWC METAR"),
+        }),
+        temperature_c: temp_c,
+        apparent_c: app,
+        apparent_formula: formula,
+        dewpoint_c: dew_c,
+        wetbulb_c: wb,
+        humidity_pct: rh,
+        wind_mps: kt_to_mps(wind_kt),
+        wind_gust_mps: kt_to_mps(gust_kt),
+        wind_dir_deg: wind_dir,
+        wind_variable: parsed.wind_var,
+        visibility_m: vis_m,
+        ceiling_ft: wxnow.core.ceiling_from_clouds(clouds.clone()),
+        slp_hpa: slp,
+        altimeter_inhg: altim_inhg,
+        pressure_tendency: tend,
+        pressure_change_hpa: tchg,
+        wx_code: wx_some.clone(),
+        wx_text: Option.Some(wx_text.clone()),
+        condition: Option.Some(condition.clone()),
+        clouds: clouds,
+        precip_1h_mm: precip_1h,
+        precip_onset_at: onset_at,
+        precip_onset_kind: onset_kind,
+        today_min_c: tmin,
+        today_max_c: tmax,
+        raw_metar: if raw.is_empty() { Option.None } else { Option.Some(raw.clone()) },
+        raw_payload: Option.Some(row.clone()),
+        quality_flags: flags,
+        temp_history: temps,
+        pressure_history: press,
+        distance_km: Option.Some(dist),
+        elev_delta_m: elev_delta,
+        bearing: brg,
+    }
+}
+
+fn capitalize_first(s: str) -> str {
+    if s.is_empty() { return s.clone() }
+    let first: str = slice_str(s.clone(), 0u64, 1u64)
+    let rest: str = if s.len() > 1u64 { slice_from_str(s.clone(), 1u64) } else { "" }
+    "${std.text.upper(first)}${rest}"
+}
+
+fn i64_opt_f64(v: Option<i64>) -> Option<f64> {
+    match v {
+        Option.Some(x) => Option.Some(x.to_f64()),
+        Option.None => Option.None,
+    }
+}
+
+fn rows_from_body(body: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if body.is_array() {
+        let i: u64 = 0u64
+        while i < body.len() {
+            match jat(body.clone(), i) {
+                Option.Some(r) => { out.push(r) }
+                Option.None => {}
+            }
+            i += 1u64
+        }
+    } else {
+        out.push(body.clone())
+    }
+    out
+}
+
+pub fn fetch_metar(pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.Observation>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let src_stale: bool = false
+    let rows: Vec<std.json.Value> = []
+    match pin_icao(pin.clone()) {
+        Option.Some(icao) => {
+            let url: str = "https://aviationweather.gov/api/data/metar?ids=${icao}&format=json&hours=18"
+            match get_json(url, 60i64, cfg, mut src_stale) {
+                Result.Err(e) => { return Result.Err(e) }
+                Result.Ok(Option.Some(body)) => { rows = rows_from_body(body.clone()) }
+                Result.Ok(Option.None) => {}
+            }
+        }
+        Option.None => {}
+    }
+    if rows.is_empty() {
+        if pin.lat == 0.0 && pin.lon == 0.0 && pin_icao(pin.clone()) is Option.None {
+            return Result.Ok(Option.None)
+        }
+        let bbox: str = "${fmt4(pin.lat - 0.5)},${fmt4(pin.lon - 0.5)},${fmt4(pin.lat + 0.5)},${fmt4(pin.lon + 0.5)}"
+        let url2: str = "https://aviationweather.gov/api/data/metar?bbox=${bbox}&format=json"
+        match get_json(url2, 60i64, cfg, mut src_stale) {
+            Result.Err(e) => { return Result.Err(e) }
+            Result.Ok(Option.Some(body)) => {
+                let candidates: Vec<std.json.Value> = rows_from_body(body.clone())
+                let best: Option<std.json.Value> = Option.None
+                let best_d: f64 = 1000000000.0
+                for cand in candidates.clone() {
+                    match (jf_str_num(cand.clone(), "lat"), jf_str_num(cand.clone(), "lon")) {
+                        (Option.Some(la), Option.Some(lo)) => {
+                            let d: f64 = wxnow.core.haversine_km(pin.lat, pin.lon, la, lo)
+                            if d < best_d { best_d = d; best = Option.Some(cand.clone()) }
+                        }
+                        _ => {}
+                    }
+                }
+                match best {
+                    Option.None => { return Result.Ok(Option.None) }
+                    Option.Some(best_row) => {
+                        let best_icao: str = js(best_row.clone(), "icaoId") ?? ""
+                        if best_icao.is_empty() {
+                            rows = [best_row.clone()]
+                        } else {
+                            let url3: str = "https://aviationweather.gov/api/data/metar?ids=${best_icao}&format=json&hours=18"
+                            match get_json(url3, 60i64, cfg, mut src_stale) {
+                                Result.Err(e) => { return Result.Err(e) }
+                                Result.Ok(Option.Some(body3)) => {
+                                    let r3: Vec<std.json.Value> = rows_from_body(body3.clone())
+                                    if r3.is_empty() { rows = [best_row.clone()] } else { rows = r3 }
+                                }
+                                Result.Ok(Option.None) => { rows = [best_row.clone()] }
+                            }
+                        }
+                    }
+                }
+            }
+            Result.Ok(Option.None) => { return Result.Ok(Option.None) }
+        }
+    }
+    if rows.is_empty() { return Result.Ok(Option.None) }
+    let latest: std.json.Value = rows[0u64].clone()
+    let mut_o: wxnow.core.Observation = observation_from_metar_row(latest, pin.clone(), rows.clone(), now)
+    if src_stale { mut_o.quality_flags.push("stale cache") }
+    Result.Ok(Option.Some(mut_o))
+}
+
+// ---- NWS source ----
+
+fn nws_clouds(p: std.json.Value) -> Vec<wxnow.core.CloudLayer> {
+    let out: Vec<wxnow.core.CloudLayer> = []
+    match jget(p.clone(), "cloudLayers") {
+        Option.Some(arr) => {
+            if arr.is_array() {
+                let i: u64 = 0u64
+                while i < arr.len() {
+                    match jat(arr.clone(), i) {
+                        Option.Some(layer) => {
+                            let amount: str = std.text.upper(js(layer.clone(), "amount") ?? "")
+                            if amount == "CLR" || amount == "SKC" || amount == "NCD" || amount == "NSC" {
+                                // skipped in Python
+                            } else {
+                                let base_m: Option<f64> = jqf(layer.clone(), "base")
+                                let ft: Option<f64> = match base_m {
+                                    Option.Some(bm) => Option.Some(bm * 3.280839895),
+                                    Option.None => Option.None,
+                                }
+                                out.push(wxnow.core.CloudLayer { cover: if amount.is_empty() { "SKC" } else { amount }, base_ft: ft })
+                            }
+                        }
+                        Option.None => {}
+                    }
+                    i += 1u64
+                }
+            }
+        }
+        Option.None => {}
+    }
+    out
+}
+
+pub fn fetch_nws(pin_in: wxnow.core.Pin, cfg: Config, now: i64) -> Result<(wxnow.core.Pin, Option<wxnow.core.Observation>), str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let pin: wxnow.core.Pin = pin_in.clone()
+    let src_stale: bool = false
+    let pts_url: str = "https://api.weather.gov/points/${fmt4(pin.lat)},${fmt4(pin.lon)}"
+    let pts_body: std.json.Value = match get_json(pts_url, 3600i64, cfg, mut src_stale) {
+        Result.Err(e) => { return Result.Err(e) }
+        Result.Ok(Option.None) => { return Result.Ok((pin.clone(), Option.None)) }
+        Result.Ok(Option.Some(b)) => b,
+    }
+    let props: std.json.Value = match jget(pts_body.clone(), "properties") {
+        Option.Some(p) => p,
+        Option.None => { return Result.Ok((pin.clone(), Option.None)) }
+    }
+    match jget(props.clone(), "relativeLocation") {
+        Option.Some(rel) => {
+            match jget(rel.clone(), "properties") {
+                Option.Some(relp) => {
+                    let city: Option<str> = js(relp.clone(), "city")
+                    let state: Option<str> = js(relp.clone(), "state")
+                    match (city.clone(), state.clone()) {
+                        (Option.Some(c), Option.Some(s)) => {
+                            if (pin.resolver == "coords" || pin.resolver == "nominatim" || pin.resolver == "ip") && !pin.name.contains(",") {
+                                pin.name = "${c}, ${s}"
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    match js(props.clone(), "timeZone") {
+        Option.Some(tz) => {
+            if pin.timezone is Option.None { pin.timezone = Option.Some(tz.clone()) }
+        }
+        Option.None => {}
+    }
+    match js(props.clone(), "radarStation") {
+        Option.Some(rs) => { pin.radar_station = Option.Some(rs.clone()) }
+        Option.None => {}
+    }
+    let st_url: Option<str> = js(props.clone(), "observationStations")
+    // Paginated station collection: the full gridpoint list (~82 KB)
+    // trips the Blood HTTP client's chunked-response limit, so page
+    // through with limit=25 via pagination.next and pick the nearest
+    // station over all pages (page 1 alone is distance-sorted, which
+    // is what Python's features[0] relies on).
+    let all_features: Vec<std.json.Value> = []
+    let next_url: Option<str> = match st_url.clone() {
+        Option.Some(u) => {
+            if u.contains("?") { Option.Some("${u}&limit=25".clone()) } else { Option.Some("${u}?limit=25".clone()) }
+        }
+        Option.None => { return Result.Ok((pin.clone(), Option.None)) }
+    }
+    let page_no: u64 = 0u64
+    while page_no < 6u64 {
+        let page_url: str = match next_url.clone() {
+            Option.Some(u) => u.clone(),
+            Option.None => { break }
+        }
+        let page_body: std.json.Value = match get_json(page_url.clone(), 3600i64, cfg, mut src_stale) {
+            Result.Err(e) => {
+                if page_no == 0u64 { return Result.Err(e) }
+                break
+            }
+            Result.Ok(Option.None) => { break }
+            Result.Ok(Option.Some(b)) => b,
+        }
+        let page_added: u64 = 0u64
+        match jget(page_body.clone(), "features") {
+            Option.Some(farr) => {
+                if farr.is_array() {
+                    let fi: u64 = 0u64
+                    while fi < farr.len() {
+                        match jat(farr.clone(), fi) {
+                            Option.Some(frow) => { all_features.push(frow.clone()); page_added += 1u64 }
+                            Option.None => {}
+                        }
+                        fi += 1u64
+                    }
+                }
+            }
+            Option.None => {}
+        }
+        if page_added == 0u64 { break }
+        next_url = match jget(page_body.clone(), "pagination") {
+            Option.Some(pg) => js(pg.clone(), "next"),
+            Option.None => Option.None,
+        }
+        page_no += 1u64
+    }
+    if all_features.is_empty() {
+        return Result.Ok((pin.clone(), Option.None))
+    }
+    let feat: std.json.Value = all_features[0u64].clone()
+    let best_d: f64 = 1000000000.0
+    for cand in all_features.clone() {
+        let cprops: std.json.Value = jget(cand.clone(), "properties") ?? std.json.Value.from_i64(0)
+        match js(cprops.clone(), "stationIdentifier") {
+            Option.Some(_) => {
+                match jget(cand.clone(), "geometry") {
+                    Option.Some(geom) => {
+                        match jget(geom.clone(), "coordinates") {
+                            Option.Some(coords) => {
+                                match (jat(coords.clone(), 0u64), jat(coords.clone(), 1u64)) {
+                                    (Option.Some(lonv), Option.Some(latv)) => {
+                                        match (lonv.as_f64(), latv.as_f64()) {
+                                            (Option.Some(lo), Option.Some(la)) => {
+                                                let d: f64 = wxnow.core.haversine_km(pin.lat, pin.lon, la, lo)
+                                                if d < best_d { best_d = d; feat = cand.clone() }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    let st_props: std.json.Value = jget(feat.clone(), "properties") ?? std.json.Value.from_i64(0)
+    let sid: Option<str> = js(st_props.clone(), "stationIdentifier")
+    let sid_s: str = match sid {
+        Option.Some(s) => s,
+        Option.None => { return Result.Ok((pin.clone(), Option.None)) }
+    }
+    let slat: f64 = pin.lat
+    let slon: f64 = pin.lon
+    match jget(feat.clone(), "geometry") {
+        Option.Some(geom) => {
+            match jget(geom.clone(), "coordinates") {
+                Option.Some(coords) => {
+                    match (jat(coords.clone(), 0u64), jat(coords.clone(), 1u64)) {
+                        (Option.Some(lonv), Option.Some(latv)) => {
+                            slon = lonv.as_f64() ?? pin.lon
+                            slat = latv.as_f64() ?? pin.lat
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    let elev: Option<f64> = jqf(st_props.clone(), "elevation")
+    let latest_url: str = "https://api.weather.gov/stations/${sid_s}/observations/latest"
+    let latest_body: std.json.Value = match get_json(latest_url, 90i64, cfg, mut src_stale) {
+        Result.Err(e) => { return Result.Err(e) }
+        Result.Ok(Option.None) => { return Result.Ok((pin.clone(), Option.None)) }
+        Result.Ok(Option.Some(b)) => b,
+    }
+    let p: std.json.Value = match jget(latest_body.clone(), "properties") {
+        Option.Some(pp) => pp,
+        Option.None => { return Result.Ok((pin.clone(), Option.None)) }
+    }
+    // history
+    let hist_url: str = "https://api.weather.gov/stations/${sid_s}/observations?limit=24"
+    let temps_newest: Vec<wxnow.core.SeriesPoint> = []
+    let press_newest: Vec<wxnow.core.SeriesPoint> = []
+    let tvals: Vec<f64> = []
+    match get_json(hist_url, 180i64, cfg, mut src_stale) {
+        Result.Ok(Option.Some(hist_body)) => {
+            match jget(hist_body.clone(), "features") {
+                Option.Some(hf) => {
+                    if hf.is_array() {
+                        let hi: u64 = 0u64
+                        while hi < hf.len() {
+                            match jat(hf.clone(), hi) {
+                                Option.Some(frow) => {
+                                    let hp: std.json.Value = jget(frow.clone(), "properties") ?? std.json.Value.from_i64(0)
+                                    let at: Option<i64> = match js(hp.clone(), "timestamp") {
+                                        Option.Some(ts) => parse_epoch_rfc(ts),
+                                        Option.None => Option.None,
+                                    }
+                                    let t: Option<f64> = jqf(hp.clone(), "temperature")
+                                    let slpv: Option<f64> = jqf(hp.clone(), "seaLevelPressure")
+                                    if slpv is Option.None { slpv = jqf(hp.clone(), "barometricPressure") }
+                                    match at {
+                                        Option.Some(a) => {
+                                            match t {
+                                                Option.Some(tv) => {
+                                                    temps_newest.push(wxnow.core.SeriesPoint { at: a, value: tv })
+                                                    tvals.push(tv)
+                                                }
+                                                Option.None => {}
+                                            }
+                                            match slpv {
+                                                Option.Some(sv) => {
+                                                    let hpa: f64 = if sv > 2000.0 { sv / 100.0 } else { sv }
+                                                    press_newest.push(wxnow.core.SeriesPoint { at: a, value: hpa })
+                                                }
+                                                Option.None => {}
+                                            }
+                                        }
+                                        Option.None => {}
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                            hi += 1u64
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        _ => {}
+    }
+    // reverse to ascending
+    let temps: Vec<wxnow.core.SeriesPoint> = reversed_points(temps_newest.clone())
+    let press: Vec<wxnow.core.SeriesPoint> = reversed_points(press_newest.clone())
+    let temp_c: Option<f64> = jqf(p.clone(), "temperature")
+    let dew_c: Option<f64> = jqf(p.clone(), "dewpoint")
+    let rh: Option<f64> = jqf(p.clone(), "relativeHumidity")
+    if rh is Option.None {
+        match (temp_c, dew_c) {
+            (Option.Some(t), Option.Some(d)) => { rh = Option.Some(wxnow.core.rh_from_temp_dew(t, d)) }
+            _ => {}
+        }
+    }
+    let wind_kmh: Option<f64> = jqf(p.clone(), "windSpeed")
+    let gust_kmh: Option<f64> = jqf(p.clone(), "windGust")
+    let wind_mps: Option<f64> = match wind_kmh { Option.Some(v) => Option.Some(v / 3.6), Option.None => Option.None }
+    let gust_mps: Option<f64> = match gust_kmh { Option.Some(v) => Option.Some(v / 3.6), Option.None => Option.None }
+    let wdir: Option<f64> = jqf(p.clone(), "windDirection")
+    let vis_m: Option<f64> = jqf(p.clone(), "visibility")
+    let slp_pa: Option<f64> = jqf(p.clone(), "seaLevelPressure")
+    let baro_pa: Option<f64> = jqf(p.clone(), "barometricPressure")
+    let slp_hpa: Option<f64> = match slp_pa { Option.Some(v) => Option.Some(v / 100.0), Option.None => Option.None }
+    let station_hpa: Option<f64> = match baro_pa { Option.Some(v) => Option.Some(v / 100.0), Option.None => Option.None }
+    if slp_hpa is Option.None { slp_hpa = station_hpa }
+    let altim_inhg: Option<f64> = match baro_pa { Option.Some(v) => Option.Some((v / 100.0) * 0.0295299830714), Option.None => Option.None }
+    let clouds: Vec<wxnow.core.CloudLayer> = nws_clouds(p.clone())
+    let wx_text: str = js(p.clone(), "textDescription") ?? "—"
+    let wx_code: Option<str> = Option.None
+    match jget(p.clone(), "presentWeather") {
+        Option.Some(pw) => {
+            if pw.is_array() && pw.len() > 0u64 {
+                let joined: str = ""
+                let j: u64 = 0u64
+                while j < pw.len() {
+                    match jat(pw.clone(), j) {
+                        Option.Some(x) => {
+                            let piece: str = js(x.clone(), "weather") ?? js(x.clone(), "modifier") ?? ""
+                            if j > 0u64 && !joined.is_empty() { joined = "${joined}, ${piece}" }
+                            else { joined = piece.clone() }
+                        }
+                        Option.None => {}
+                    }
+                    j += 1u64
+                }
+                if !joined.is_empty() { wx_code = Option.Some(joined) }
+            }
+        }
+        Option.None => {}
+    }
+    let raw: Option<str> = js(p.clone(), "rawMessage")
+    let heat: Option<f64> = jqf(p.clone(), "heatIndex")
+    let chill: Option<f64> = jqf(p.clone(), "windChill")
+    let app: Option<f64> = Option.None
+    let formula: Option<str> = Option.None
+    match heat {
+        Option.Some(hv) => { app = Option.Some(hv); formula = Option.Some("heat-index") }
+        Option.None => {
+            match chill {
+                Option.Some(cv) => { app = Option.Some(cv); formula = Option.Some("wind-chill") }
+                Option.None => {
+                    let (a2, f2): (Option<f64>, Option<str>) = wxnow.core.apparent(temp_c, rh, wind_mps)
+                    app = a2
+                    formula = f2.clone()
+                }
+            }
+        }
+    }
+    let wb: Option<f64> = match (temp_c, rh) {
+        (Option.Some(t), Option.Some(r)) => Option.Some(wxnow.core.wetbulb_stull(t, r)),
+        _ => Option.None,
+    }
+    let observed: Option<i64> = match js(p.clone(), "timestamp") {
+        Option.Some(ts) => parse_epoch_rfc(ts),
+        Option.None => Option.None,
+    }
+    let dist: f64 = wxnow.core.haversine_km(pin.lat, pin.lon, slat, slon)
+    let brg: Option<str> = if dist > 0.15 {
+        Option.Some(wxnow.core.compass8(Option.Some(wxnow.core.initial_bearing(pin.lat, pin.lon, slat, slon))))
+    } else { Option.None }
+    let elev_delta: Option<f64> = Option.None
+    match (elev, pin.elevation_m) {
+        (Option.Some(e), Option.Some(pe)) => { elev_delta = Option.Some(e - pe) }
+        _ => {}
+    }
+    let precip_3h: Option<f64> = jqf(p.clone(), "precipitationLast3Hours")
+    let precip_1h: Option<f64> = jqf(p.clone(), "precipitationLastHour")
+    let tmin: Option<f64> = jqf(p.clone(), "minTemperatureLast24Hours")
+    let tmax: Option<f64> = jqf(p.clone(), "maxTemperatureLast24Hours")
+    if tmin is Option.None && !tvals.is_empty() {
+        let lo: f64 = tvals[0u64]
+        let hii: f64 = tvals[0u64]
+        for tv in tvals.clone() {
+            if tv < lo { lo = tv }
+            if tv > hii { hii = tv }
+        }
+        tmin = Option.Some(lo)
+        if tmax is Option.None { tmax = Option.Some(hii) }
+    }
+    let tend: Option<str> = Option.None
+    let tchg: Option<f64> = Option.None
+    if press.len() >= 2u64 {
+        let latest_p: wxnow.core.SeriesPoint = press[press.len() - 1u64].clone()
+        let target: i64 = latest_p.at - 10800i64
+        let best: wxnow.core.SeriesPoint = press[0u64].clone()
+        let best_dist: i64 = abs_i64(best.at - target)
+        let pi: u64 = 0u64
+        while pi < press.len() {
+            let pp: wxnow.core.SeriesPoint = press[pi].clone()
+            let d: i64 = abs_i64(pp.at - target)
+            if d < best_dist { best_dist = d; best = pp.clone() }
+            pi += 1u64
+        }
+        let ch: f64 = latest_p.value - best.value
+        tchg = Option.Some(ch)
+        tend = Option.Some(wxnow.core.pressure_tendency_label(Option.Some(ch), Option.None))
+    }
+    let st_name: str = js(st_props.clone(), "name") ?? js(p.clone(), "stationName") ?? sid_s.clone()
+    let provider_s: str = js(st_props.clone(), "provider") ?? "NWS"
+    let flags: Vec<str> = []
+    match jget(p.clone(), "temperature") {
+        Option.Some(tobj) => {
+            match js(tobj.clone(), "qualityControl") {
+                Option.Some(qc) => {
+                    if qc != "V" && qc != "C" && !qc.is_empty() { flags.push("QC ${qc}") }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    if wx_text == "—" {
+        wx_text = wxnow.core.decode_metar_wx(wx_code.clone())
+    }
+    let mut_o: wxnow.core.Observation = wxnow.core.Observation {
+        source_id: "nws",
+        source_label: "NWS ${sid_s}",
+        kind: "observation",
+        kind_label: "official",
+        fetched_at: now,
+        observed_at: observed,
+        station: Option.Some(wxnow.core.Station {
+            id: sid_s.clone(),
+            name: st_name,
+            lat: slat,
+            lon: slon,
+            elevation_m: elev,
+            kind: "nws",
+            official: true,
+            auto: provider_s.contains("ASOS"),
+            provider: Option.Some(provider_s),
+        }),
+        temperature_c: temp_c,
+        apparent_c: app,
+        apparent_formula: formula,
+        dewpoint_c: dew_c,
+        wetbulb_c: wb,
+        humidity_pct: rh,
+        wind_mps: wind_mps,
+        wind_gust_mps: gust_mps,
+        wind_dir_deg: wdir,
+        visibility_m: vis_m,
+        ceiling_ft: wxnow.core.ceiling_from_clouds(clouds.clone()),
+        slp_hpa: slp_hpa,
+        station_pressure_hpa: station_hpa,
+        altimeter_inhg: altim_inhg,
+        pressure_tendency: tend,
+        pressure_change_hpa: tchg,
+        wx_code: wx_code.clone(),
+        wx_text: Option.Some(wx_text.clone()),
+        condition: Option.Some(wx_text.clone()),
+        clouds: clouds,
+        precip_1h_mm: precip_1h,
+        precip_3h_mm: precip_3h,
+        today_min_c: tmin,
+        today_max_c: tmax,
+        raw_metar: raw,
+        raw_payload: Option.Some(p.clone()),
+        quality_flags: flags,
+        temp_history: temps,
+        pressure_history: press,
+        distance_km: Option.Some(dist),
+        elev_delta_m: elev_delta,
+        bearing: brg,
+    }
+    if src_stale { mut_o.quality_flags.push("stale cache") }
+    Result.Ok((pin.clone(), Option.Some(mut_o)))
+}
+
+fn reversed_points(v: Vec<wxnow.core.SeriesPoint>) -> Vec<wxnow.core.SeriesPoint> {
+    let out: Vec<wxnow.core.SeriesPoint> = []
+    let i: u64 = v.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(v[i].clone())
+    }
+    out
+}
+
+fn ring_from_value(ringv: std.json.Value) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if ringv.is_array() {
+        let i: u64 = 0u64
+        while i < ringv.len() {
+            match jat(ringv.clone(), i) {
+                Option.Some(pair) => {
+                    match (jat(pair.clone(), 0u64), jat(pair.clone(), 1u64)) {
+                        (Option.Some(a), Option.Some(b)) => {
+                            match (a.as_f64(), b.as_f64()) {
+                                (Option.Some(lon), Option.Some(lat)) => { out.push((lon, lat)) }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Option.None => {}
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn point_in_geometry(lat: f64, lon: f64, geom: Option<std.json.Value>) -> Option<bool> {
+    match geom {
+        Option.None => Option.None,
+        Option.Some(g) => {
+            let gtype: str = std.text.lower(js(g.clone(), "type") ?? "")
+            match jget(g.clone(), "coordinates") {
+                Option.None => Option.None,
+                Option.Some(coords) => {
+                    if gtype == "polygon" {
+                        match jat(coords.clone(), 0u64) {
+                            Option.Some(ringv) => {
+                                let ring: Vec<(f64, f64)> = ring_from_value(ringv.clone())
+                                if ring.is_empty() { Option.None }
+                                else { Option.Some(wxnow.core.point_in_ring(lat, lon, ring)) }
+                            }
+                            Option.None => Option.None,
+                        }
+                    } else if gtype == "multipolygon" {
+                        let any: bool = false
+                        let tested: bool = false
+                        let i: u64 = 0u64
+                        while i < coords.len() {
+                            match jat(coords.clone(), i) {
+                                Option.Some(poly) => {
+                                    match jat(poly.clone(), 0u64) {
+                                        Option.Some(ringv) => {
+                                            let ring2: Vec<(f64, f64)> = ring_from_value(ringv.clone())
+                                            if !ring2.is_empty() {
+                                                tested = true
+                                                if wxnow.core.point_in_ring(lat, lon, ring2) { any = true }
+                                            }
+                                        }
+                                        Option.None => {}
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                            i += 1u64
+                        }
+                        if tested { Option.Some(any) } else { Option.None }
+                    } else {
+                        Option.None
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn alert_color(severity: str, event: str) -> str {
+    let s: str = std.text.lower(severity.clone())
+    let e: str = std.text.lower(event.clone())
+    if s == "extreme" || e.contains("tornado") || e.contains("warning") { "red" }
+    else { "amber" }
+}
+
+pub fn fetch_nws_alerts(pin: wxnow.core.Pin, cfg: Config) -> Result<Option<Vec<wxnow.core.Alert>>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let url: str = "https://api.weather.gov/alerts/active?point=${fmt4(pin.lat)},${fmt4(pin.lon)}"
+    let _alerts_stale: bool = false
+    match get_json(url, 60i64, cfg, mut _alerts_stale) {
+        Result.Err(e) => Result.Err(e),
+        Result.Ok(Option.None) => Result.Ok(Option.Some([])),
+        Result.Ok(Option.Some(body)) => {
+            let out: Vec<wxnow.core.Alert> = []
+            match jget(body.clone(), "features") {
+                Option.Some(features) => {
+                    if features.is_array() {
+                        let i: u64 = 0u64
+                        while i < features.len() {
+                            match jat(features.clone(), i) {
+                                Option.Some(f) => {
+                                    let p: std.json.Value = jget(f.clone(), "properties") ?? std.json.Value.from_i64(0)
+                                    let contains: Option<bool> = point_in_geometry(pin.lat, pin.lon, jget(f.clone(), "geometry"))
+                                    match contains {
+                                        Option.Some(false) => {}
+                                        _ => {
+                                            let onset_s: Option<str> = match js(p.clone(), "onset") {
+                                                Option.Some(v) => Option.Some(v),
+                                                Option.None => js(p.clone(), "effective"),
+                                            }
+                                            let ends_s: Option<str> = match js(p.clone(), "ends") {
+                                                Option.Some(v) => Option.Some(v),
+                                                Option.None => js(p.clone(), "expires"),
+                                            }
+                                            out.push(wxnow.core.Alert {
+                                                id: js(p.clone(), "id") ?? js(f.clone(), "id") ?? "",
+                                                event: js(p.clone(), "event") ?? "Alert",
+                                                headline: js(p.clone(), "headline") ?? js(p.clone(), "event") ?? "",
+                                                severity: js(p.clone(), "severity") ?? "",
+                                                urgency: js(p.clone(), "urgency") ?? "",
+                                                description: js(p.clone(), "description") ?? "",
+                                                instruction: js(p.clone(), "instruction"),
+                                                onset: match onset_s { Option.Some(s) => parse_epoch_rfc(s), Option.None => Option.None },
+                                                ends: match ends_s { Option.Some(s) => parse_epoch_rfc(s), Option.None => Option.None },
+                                                source: "nws",
+                                                color: alert_color(js(p.clone(), "severity") ?? "", js(p.clone(), "event") ?? ""),
+                                                contains_pin: contains,
+                                            })
+                                        }
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                            i += 1u64
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+            Result.Ok(Option.Some(out))
+        }
+    }
+}
+
+// ---- Open-Meteo sources ----
+
+pub const OM_CURRENT_VARS: str = "temperature_2m,relative_humidity_2m,apparent_temperature,dew_point_2m,precipitation,rain,snowfall,weather_code,cloud_cover,pressure_msl,surface_pressure,wind_speed_10m,wind_direction_10m,wind_gusts_10m,visibility,is_day"
+
+fn om_pressure_change_3h(body: std.json.Value, current_at: Option<i64>, current_hpa: Option<f64>) -> Option<f64> {
+    match (current_at, current_hpa) {
+        (Option.Some(at), Option.Some(cur)) => {
+            match jget(body.clone(), "hourly") {
+                Option.None => Option.None,
+                Option.Some(hourly) => {
+                    let times: std.json.Value = jget(hourly.clone(), "time") ?? std.json.Value.from_i64(0)
+                    let pressures: std.json.Value = jget(hourly.clone(), "pressure_msl") ?? std.json.Value.from_i64(0)
+                    if !times.is_array() || !pressures.is_array() { return Option.None }
+                    let target: i64 = at - 10800i64
+                    let best_dist: i64 = 0i64
+                    let best_past: f64 = 0.0
+                    let found: bool = false
+                    let i: u64 = 0u64
+                    while i < times.len() && i < pressures.len() {
+                        match (jat(times.clone(), i), jat(pressures.clone(), i)) {
+                            (Option.Some(tv), Option.Some(pv)) => {
+                                let ts_str: Option<str> = tv.as_str()
+                                let past: Option<f64> = pv.as_f64()
+                                match (ts_str, past) {
+                                    (Option.Some(tss), Option.Some(pp)) => {
+                                        match parse_epoch_naive(tss.clone()) {
+                                            Option.Some(pt) => {
+                                                if pt <= at {
+                                                    let d: i64 = abs_i64(pt - target)
+                                                    if !found || d < best_dist {
+                                                        best_dist = d
+                                                        best_past = pp
+                                                        found = true
+                                                    }
+                                                }
+                                            }
+                                            Option.None => {}
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1u64
+                    }
+                    if !found || best_dist > 5400i64 { Option.None }
+                    else { Option.Some(cur - best_past) }
+                }
+            }
+        }
+        _ => Option.None,
+    }
+}
+
+pub fn fetch_open_meteo(pin_in: wxnow.core.Pin, cfg: Config, now: i64) -> Result<(wxnow.core.Pin, Option<wxnow.core.Observation>), str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let pin: wxnow.core.Pin = pin_in.clone()
+    let url: str = "https://api.open-meteo.com/v1/forecast?latitude=${fmt4(pin.lat)}&longitude=${fmt4(pin.lon)}&current=${OM_CURRENT_VARS}&hourly=temperature_2m,precipitation,pressure_msl&past_hours=4&forecast_hours=0&timezone=UTC&wind_speed_unit=ms&precipitation_unit=mm"
+    let src_stale: bool = false
+    let body: std.json.Value = match get_json(url, 180i64, cfg, mut src_stale) {
+        Result.Err(e) => { return Result.Err(e) }
+        Result.Ok(Option.None) => { return Result.Ok((pin.clone(), Option.None)) }
+        Result.Ok(Option.Some(b)) => b,
+    }
+    let cur: std.json.Value = match jget(body.clone(), "current") {
+        Option.Some(c) => c,
+        Option.None => { return Result.Ok((pin.clone(), Option.None)) }
+    }
+    let elev: Option<f64> = jf(body.clone(), "elevation")
+    match elev {
+        Option.Some(e) => {
+            if pin.elevation_m is Option.None { pin.elevation_m = Option.Some(e) }
+        }
+        Option.None => {}
+    }
+    let temp: Option<f64> = jf(cur.clone(), "temperature_2m")
+    let rh: Option<f64> = jf(cur.clone(), "relative_humidity_2m")
+    let dew: Option<f64> = jf(cur.clone(), "dew_point_2m")
+    let app_om: Option<f64> = jf(cur.clone(), "apparent_temperature")
+    let wind: Option<f64> = jf(cur.clone(), "wind_speed_10m")
+    let gust: Option<f64> = jf(cur.clone(), "wind_gusts_10m")
+    let wdir: Option<f64> = jf(cur.clone(), "wind_direction_10m")
+    let slp: Option<f64> = jf(cur.clone(), "pressure_msl")
+    let sfc: Option<f64> = jf(cur.clone(), "surface_pressure")
+    let vis: Option<f64> = jf(cur.clone(), "visibility")
+    let cover: Option<f64> = jf(cur.clone(), "cloud_cover")
+    let precip: Option<f64> = jf(cur.clone(), "precipitation")
+    let rain: Option<f64> = jf(cur.clone(), "rain")
+    let code_f: Option<f64> = jf(cur.clone(), "weather_code")
+    let code: Option<i64> = match code_f {
+        Option.Some(v) => Option.Some(v.to_i64()),
+        Option.None => Option.None,
+    }
+    let (phrase, _kind): (str, str) = wxnow.core.wmo_text(code)
+    let wb: Option<f64> = match (temp, rh) {
+        (Option.Some(t), Option.Some(r)) => Option.Some(wxnow.core.wetbulb_stull(t, r)),
+        _ => Option.None,
+    }
+    let app: Option<f64> = Option.None
+    let formula: Option<str> = Option.None
+    {
+        let (a2, f2): (Option<f64>, Option<str>) = wxnow.core.apparent(temp, rh, wind)
+        app = a2
+        formula = f2.clone()
+    }
+    match app_om {
+        Option.Some(av) => {
+            if formula == .Some("dry-bulb") {
+                app = Option.Some(av)
+                formula = Option.Some("apparent")
+            }
+        }
+        Option.None => {}
+    }
+    let clouds: Vec<wxnow.core.CloudLayer> = []
+    match cover {
+        Option.Some(cv) => {
+            let cvr: str = ""
+            if cv < 10.0 { cvr = "CLR" }
+            else if cv < 30.0 { cvr = "FEW" }
+            else if cv < 60.0 { cvr = "SCT" }
+            else if cv < 90.0 { cvr = "BKN" }
+            else { cvr = "OVC" }
+            if cvr != "CLR" {
+                clouds.push(wxnow.core.CloudLayer { cover: cvr.clone(), base_ft: Option.None })
+            }
+        }
+        Option.None => {}
+    }
+    let observed: Option<i64> = match js(cur.clone(), "time") {
+        Option.Some(t) => parse_epoch_naive(t),
+        Option.None => Option.None,
+    }
+    let tchg: Option<f64> = om_pressure_change_3h(body.clone(), observed, slp)
+    let tend: Option<str> = match tchg {
+        Option.Some(_) => Option.Some(wxnow.core.pressure_tendency_label(tchg, Option.None)),
+        Option.None => Option.None,
+    }
+    let grid_lat: f64 = jf(body.clone(), "latitude") ?? pin.lat
+    let grid_lon: f64 = jf(body.clone(), "longitude") ?? pin.lon
+    let dist: f64 = wxnow.core.haversine_km(pin.lat, pin.lon, grid_lat, grid_lon)
+    let brg: Option<str> = if dist > 0.2 {
+        Option.Some(wxnow.core.compass8(Option.Some(wxnow.core.initial_bearing(pin.lat, pin.lon, grid_lat, grid_lon))))
+    } else { Option.None }
+    let elev_delta: Option<f64> = Option.None
+    match (elev, pin.elevation_m) {
+        (Option.Some(e), Option.Some(pe)) => { elev_delta = Option.Some(e - pe) }
+        _ => {}
+    }
+    let altim: Option<f64> = match slp {
+        Option.Some(s) => Option.Some(s * 0.0295299830714),
+        Option.None => Option.None,
+    }
+    let wx_code: Option<str> = Option.None
+    match rain {
+        Option.Some(r) => {
+            if r > 0.0 { wx_code = Option.Some("RA") }
+        }
+        Option.None => {}
+    }
+    if wx_code is Option.None {
+        match precip {
+            Option.Some(pr) => {
+                if pr > 0.0 { wx_code = Option.Some("RA") }
+            }
+            Option.None => {}
+        }
+    }
+    let qflags: Vec<str> = ["model", "nowcast"]
+    let mut_o: wxnow.core.Observation = wxnow.core.Observation {
+        source_id: "open-meteo",
+        source_label: "Open-Meteo",
+        kind: "nowcast",
+        kind_label: "model nowcast",
+        fetched_at: now,
+        observed_at: observed,
+        station: Option.Some(wxnow.core.Station {
+            id: "open-meteo",
+            name: "Open-Meteo grid ${fmt4(grid_lat)},${fmt4(grid_lon)}",
+            lat: grid_lat,
+            lon: grid_lon,
+            elevation_m: elev,
+            kind: "model",
+            official: false,
+            provider: Option.Some("Open-Meteo"),
+        }),
+        temperature_c: temp,
+        apparent_c: app,
+        apparent_formula: formula,
+        dewpoint_c: dew,
+        wetbulb_c: wb,
+        humidity_pct: rh,
+        wind_mps: wind,
+        wind_gust_mps: gust,
+        wind_dir_deg: wdir,
+        visibility_m: vis,
+        slp_hpa: slp,
+        station_pressure_hpa: sfc,
+        altimeter_inhg: altim,
+        pressure_tendency: tend,
+        pressure_change_hpa: tchg,
+        wx_code: wx_code.clone(),
+        wx_text: Option.Some(phrase.clone()),
+        condition: Option.Some(phrase.clone()),
+        clouds: clouds,
+        cloud_cover_pct: cover,
+        precip_mm: precip,
+        precip_rate_mmh: precip,
+        raw_payload: Option.Some(cur.clone()),
+        quality_flags: qflags,
+        distance_km: Option.Some(dist),
+        elev_delta_m: elev_delta,
+        bearing: brg,
+    }
+    if src_stale { mut_o.quality_flags.push("stale cache") }
+    Result.Ok((pin.clone(), Option.Some(mut_o)))
+}
+
+fn dominant_pollutant(pm25: Option<f64>, pm10: Option<f64>, o3: Option<f64>, no2: Option<f64>) -> Option<str> {
+    let ranked: [(str, Option<f64>, f64)] = [("PM2.5", pm25, 12.0), ("PM10", pm10, 54.0), ("O3", o3, 100.0), ("NO2", no2, 100.0)]
+    let best_name: Option<str> = Option.None
+    let best_score: f64 = -1.0
+    for (name, val, refv) in ranked {
+        match val {
+            Option.Some(v) => {
+                let score: f64 = v / refv
+                if score > best_score { best_score = score; best_name = Option.Some(name.clone()) }
+            }
+            Option.None => {}
+        }
+    }
+    best_name
+}
+
+pub fn fetch_air_quality(pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.Observation>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let url: str = "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${fmt4(pin.lat)}&longitude=${fmt4(pin.lon)}&current=us_aqi,pm2_5,pm10,ozone,nitrogen_dioxide,carbon_monoxide,sulphur_dioxide,uv_index"
+    let src_stale: bool = false
+    let body: std.json.Value = match get_json(url, 300i64, cfg, mut src_stale) {
+        Result.Err(e) => { return Result.Err(e) }
+        Result.Ok(Option.None) => { return Result.Ok(Option.None) }
+        Result.Ok(Option.Some(b)) => b,
+    }
+    let cur: std.json.Value = match jget(body.clone(), "current") {
+        Option.Some(c) => c,
+        Option.None => { return Result.Ok(Option.None) }
+    }
+    let aqi: Option<f64> = jf(cur.clone(), "us_aqi")
+    let pm25: Option<f64> = jf(cur.clone(), "pm2_5")
+    let pm10: Option<f64> = jf(cur.clone(), "pm10")
+    let o3: Option<f64> = jf(cur.clone(), "ozone")
+    let no2: Option<f64> = jf(cur.clone(), "nitrogen_dioxide")
+    let uv: Option<f64> = jf(cur.clone(), "uv_index")
+    let observed: Option<i64> = match js(cur.clone(), "time") {
+        Option.Some(t) => parse_epoch_naive(t),
+        Option.None => Option.None,
+    }
+    let grid_lat: f64 = jf(body.clone(), "latitude") ?? pin.lat
+    let grid_lon: f64 = jf(body.clone(), "longitude") ?? pin.lon
+    let mut_o: wxnow.core.Observation = wxnow.core.Observation {
+        source_id: "open-meteo-aq",
+        source_label: "Open-Meteo AQ",
+        kind: "nowcast",
+        kind_label: "air nowcast",
+        fetched_at: now,
+        observed_at: observed,
+        station: Option.Some(wxnow.core.Station {
+            id: "open-meteo-aq",
+            name: "Open-Meteo AQ ${fmt4(grid_lat)},${fmt4(grid_lon)}",
+            lat: grid_lat,
+            lon: grid_lon,
+            elevation_m: jf(body.clone(), "elevation"),
+            kind: "model",
+            official: false,
+            provider: Option.Some("Open-Meteo AQ"),
+        }),
+        aqi_us: aqi,
+        aqi_category: wxnow.core.aqi_category(aqi),
+        pm25: pm25,
+        pm10: pm10,
+        o3: o3,
+        no2: no2,
+        co: jf(cur.clone(), "carbon_monoxide"),
+        so2: jf(cur.clone(), "sulphur_dioxide"),
+        uv_index: uv,
+        raw_payload: Option.Some(cur.clone()),
+        quality_flags: ["model", "nowcast", "air"],
+        distance_km: Option.Some(wxnow.core.haversine_km(pin.lat, pin.lon, grid_lat, grid_lon)),
+        condition: dominant_pollutant(pm25, pm10, o3, no2),
+    }
+    if src_stale { mut_o.quality_flags.push("stale cache") }
+    Result.Ok(Option.Some(mut_o))
+}
+
+// ---- Snapshot engine ----
+
+fn enabled(cfg: Config, id: str) -> bool { cfg.enabled.contains(id.clone()) }
+
+fn metar_branch(en: bool, pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.Observation>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if en { fetch_metar(pin.clone(), cfg.clone(), now) } else { Result.Ok(Option.None) }
+}
+
+fn nws_branch(en: bool, pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<(wxnow.core.Pin, Option<wxnow.core.Observation>), str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if en { fetch_nws(pin.clone(), cfg.clone(), now) } else { Result.Ok((pin.clone(), Option.None)) }
+}
+
+fn om_branch(en: bool, pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<(wxnow.core.Pin, Option<wxnow.core.Observation>), str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if en { fetch_open_meteo(pin.clone(), cfg.clone(), now) } else { Result.Ok((pin.clone(), Option.None)) }
+}
+
+fn aq_branch(en: bool, pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.Observation>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if en { fetch_air_quality(pin.clone(), cfg.clone(), now) } else { Result.Ok(Option.None) }
+}
+
+fn buoy_branch(en: bool, pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.Observation>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if en { fetch_buoy(pin.clone(), cfg.clone(), now) } else { Result.Ok(Option.None) }
+}
+
+fn airnow_branch(en: bool, pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.Observation>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if en { fetch_airnow(pin.clone(), cfg.clone(), now) } else { Result.Ok(Option.None) }
+}
+
+fn alerts_branch(en: bool, pin: wxnow.core.Pin, cfg: Config) -> Result<Option<Vec<wxnow.core.Alert>>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if en { fetch_nws_alerts(pin.clone(), cfg.clone()) } else { Result.Ok(Option.None) }
+}
+
+fn sigmet_branch(en: bool, pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<Vec<wxnow.core.Alert>>, str> needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if en { fetch_sigmet(pin.clone(), cfg.clone(), now) } else { Result.Ok(Option.None) }
+}
+
+fn radar_branch(en: bool, pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.RadarSnap>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if en { fetch_radar(pin.clone(), cfg.clone(), now) } else { Result.Ok(Option.None) }
+}
+
+fn tide_branch(en: bool, pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.TideSnap>, str> needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if en { fetch_tides(pin.clone(), cfg.clone(), now) } else { Result.Ok(Option.None) }
+}
+
+fn lightning_branch(en: bool, pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.LightningSnap>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if en { fetch_lightning(pin.clone(), cfg.clone(), now) } else { Result.Ok(Option.None) }
+}
+
+fn fanout_wave1(en_metar: bool, en_nws: bool, en_om: bool, en_radar: bool, pin: wxnow.core.Pin, cfg: Config, now: i64) -> (Result<Option<wxnow.core.Observation>, str>, Result<(wxnow.core.Pin, Option<wxnow.core.Observation>), str>, Result<(wxnow.core.Pin, Option<wxnow.core.Observation>), str>, Result<Option<wxnow.core.RadarSnap>, str>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    all {
+        metar_branch(en_metar, pin.clone(), cfg.clone(), now),
+        nws_branch(en_nws, pin.clone(), cfg.clone(), now),
+        om_branch(en_om, pin.clone(), cfg.clone(), now),
+        radar_branch(en_radar, pin.clone(), cfg.clone(), now)
+    }
+}
+
+fn fanout_wave2(en_aq: bool, en_buoy: bool, en_airnow: bool, en_alerts: bool, en_sigmet: bool, pin: wxnow.core.Pin, cfg: Config, now: i64) -> (Result<Option<wxnow.core.Observation>, str>, Result<Option<wxnow.core.Observation>, str>, Result<Option<wxnow.core.Observation>, str>, Result<Option<Vec<wxnow.core.Alert>>, str>, Result<Option<Vec<wxnow.core.Alert>>, str>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    all {
+        aq_branch(en_aq, pin.clone(), cfg.clone(), now),
+        buoy_branch(en_buoy, pin.clone(), cfg.clone(), now),
+        airnow_branch(en_airnow, pin.clone(), cfg.clone(), now),
+        alerts_branch(en_alerts, pin.clone(), cfg.clone()),
+        sigmet_branch(en_sigmet, pin.clone(), cfg.clone(), now)
+    }
+}
+
+fn fanout_wave3(en_tides: bool, en_lightning: bool, en_om: bool, pin: wxnow.core.Pin, cfg: Config, now: i64) -> (Result<Option<wxnow.core.TideSnap>, str>, Result<Option<wxnow.core.LightningSnap>, str>, Option<i64>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    all {
+        tide_branch(en_tides, pin.clone(), cfg.clone(), now),
+        lightning_branch(en_lightning, pin.clone(), cfg.clone(), now),
+        pin_offset_branch(en_om, pin.clone(), cfg.clone())
+    }
+}
+
+fn pin_offset_branch(enabled_om: bool, pin: wxnow.core.Pin, cfg: Config) -> Option<i64> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    if enabled_om {
+        fetch_pin_offset(pin.clone(), cfg.clone())
+    } else {
+        Option.None
+    }
+}
+
+pub fn fetch_snapshot(query: Option<str>, station: Option<str>, cfg: Config, offline: bool) -> Result<wxnow.core.Snapshot, str> needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    fetch_snapshot_light(query.clone(), station.clone(), cfg.clone(), offline, false)
+}
+
+pub fn fetch_snapshot_light(query: Option<str>, station: Option<str>, cfg: Config, offline: bool, light: bool) -> Result<wxnow.core.Snapshot, str> needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let q: Option<str> = Option.None
+    match station.clone() {
+        Option.Some(s) => {
+            if !s.trim().is_empty() { q = Option.Some(s.trim().clone()) }
+        }
+        Option.None => {}
+    }
+    if q is Option.None {
+        match query.clone() {
+            Option.Some(s) => {
+                if !s.trim().is_empty() { q = Option.Some(s.trim().clone()) }
+            }
+            Option.None => {}
+        }
+    }
+    if q is Option.None {
+        match cfg.default_location.clone() {
+            Option.Some(d) => {
+                if !d.trim().is_empty() { q = Option.Some(d.trim().clone()) }
+            }
+            Option.None => {}
+        }
+    }
+    let pin: wxnow.core.Pin = match resolve_pin(q.clone(), cfg) {
+        Result.Ok(p) => p,
+        Result.Err(e) => { return Result.Err("Location resolution failed: ${e}") }
+    }
+    match station.clone() {
+        Option.Some(s) => {
+            if !s.trim().is_empty() {
+                pin.locked_station = Option.Some(std.text.upper(s.trim().clone()))
+            }
+        }
+        Option.None => {}
+    }
+    fetch_snapshot_resolved(pin.clone(), cfg.clone(), offline, light)
+}
+
+pub fn fetch_snapshot_resolved(pin_in: wxnow.core.Pin, cfg: Config, offline: bool, light: bool) -> Result<wxnow.core.Snapshot, str> needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let pin: wxnow.core.Pin = pin_in.clone()
+    let cfg: Config = cfg.clone()
+    cfg.offline = offline
+    cache_maybe_prune(cfg.clone())
+    let now: i64 = now_epoch()
+    let en_metar: bool = enabled(cfg.clone(), "metar")
+    let en_nws: bool = enabled(cfg.clone(), "nws")
+    let en_om: bool = enabled(cfg.clone(), "open-meteo")
+    let en_aq: bool = enabled(cfg.clone(), "open-meteo-aq")
+    let en_buoy: bool = enabled(cfg.clone(), "buoy")
+    let en_alerts: bool = enabled(cfg.clone(), "nws-alerts")
+    let en_sigmet: bool = enabled(cfg.clone(), "sigmet") && !light
+    let en_radar: bool = enabled(cfg.clone(), "radar") && !light
+    let en_tides: bool = enabled(cfg.clone(), "tides") && !light
+    let en_airnow: bool = enabled(cfg.clone(), "airnow") && cfg_key(cfg.clone(), "airnow") is Option.Some(_)
+    let en_lightning: bool = enabled(cfg.clone(), "lightning") && !light && cfg_key(cfg.clone(), "lightning") is Option.Some(_)
+    // Full fan-out: every enabled source runs concurrently (all{} fibers
+    // over the reactor HTTP client), like Python's asyncio.gather. Results
+    // are merged afterwards in registry order, so output stays
+    // deterministic regardless of completion order.
+    let ((metar_r, nws_r, om_r, radar_r), (aq_r, buoy_r, airnow_r, alerts_r, hazards_r), (tide_r, lightning_r, offset_r)) = all {
+        fanout_wave1(en_metar, en_nws, en_om, en_radar, pin.clone(), cfg.clone(), now),
+        fanout_wave2(en_aq, en_buoy, en_airnow, en_alerts, en_sigmet, pin.clone(), cfg.clone(), now),
+        fanout_wave3(en_tides, en_lightning, en_om && !light, pin.clone(), cfg.clone(), now)
+    }
+    // Pin merge: NWS enrichment (name/timezone/radar station) first, then
+    // the Open-Meteo elevation fill — same end state as the old sequential
+    // engine, where OM received the NWS-mutated pin.
+    match nws_r.clone() {
+        Result.Ok(pair) => { pin = pair.0 }
+        Result.Err(_) => {}
+    }
+    match om_r.clone() {
+        Result.Ok(pair2) => {
+            match pin.elevation_m {
+                Option.None => { pin.elevation_m = pair2.0.elevation_m }
+                Option.Some(_) => {}
+            }
+        }
+        Result.Err(_) => {}
+    }
+    match offset_r {
+        Option.Some(off) => { pin.utc_offset_secs = Option.Some(off) }
+        Option.None => {}
+    }
+    Result.Ok(assemble_snapshot(pin.clone(), cfg.clone(), now, offline, metar_r, nws_r, om_r, aq_r, buoy_r, airnow_r, alerts_r, hazards_r, radar_r, tide_r, lightning_r))
+}
+
+
+fn assemble_snapshot(pin: wxnow.core.Pin, cfg: Config, now: i64, offline: bool, metar_r: Result<Option<wxnow.core.Observation>, str>, nws_r: Result<(wxnow.core.Pin, Option<wxnow.core.Observation>), str>, om_r: Result<(wxnow.core.Pin, Option<wxnow.core.Observation>), str>, aq_r: Result<Option<wxnow.core.Observation>, str>, buoy_r: Result<Option<wxnow.core.Observation>, str>, airnow_r: Result<Option<wxnow.core.Observation>, str>, alerts_r: Result<Option<Vec<wxnow.core.Alert>>, str>, hazards_r: Result<Option<Vec<wxnow.core.Alert>>, str>, radar_r: Result<Option<wxnow.core.RadarSnap>, str>, tide_r: Result<Option<wxnow.core.TideSnap>, str>, lightning_r: Result<Option<wxnow.core.LightningSnap>, str>) -> wxnow.core.Snapshot {
+    let warnings: Vec<str> = []
+    let obs: Vec<wxnow.core.Observation> = []
+    let alerts: Vec<wxnow.core.Alert> = []
+    let hazards: Vec<wxnow.core.Alert> = []
+    let radar_out: Option<wxnow.core.RadarSnap> = Option.None
+    let tide_out: Option<wxnow.core.TideSnap> = Option.None
+    let lightning_out: Option<wxnow.core.LightningSnap> = Option.None
+    let ok_count: u64 = 0u64
+    let fail_count: u64 = 0u64
+    match metar_r {
+        Result.Err(e) => { fail_count += 1u64; warnings.push("metar: ${e}") }
+        Result.Ok(Option.Some(o)) => {
+            ok_count += 1u64
+            let oo: wxnow.core.Observation = o.clone()
+            if wxnow.core.is_stale(oo.observed_at, now, oo.kind.clone()) { oo.stale = true }
+            if oo.quality_flags.contains("stale cache") { warnings.push("metar: showing stale cached data") }
+            obs.push(oo)
+        }
+        Result.Ok(Option.None) => {}
+    }
+    match nws_r {
+        Result.Err(e) => { fail_count += 1u64; warnings.push("nws: ${e}") }
+        Result.Ok(pair) => {
+            match pair.1.clone() {
+                Option.Some(o) => {
+                    ok_count += 1u64
+                    let oo2: wxnow.core.Observation = o.clone()
+                    if wxnow.core.is_stale(oo2.observed_at, now, oo2.kind.clone()) { oo2.stale = true }
+                    if oo2.quality_flags.contains("stale cache") { warnings.push("nws: showing stale cached data") }
+                    obs.push(oo2)
+                }
+                Option.None => {}
+            }
+        }
+    }
+    match om_r {
+        Result.Err(e) => { fail_count += 1u64; warnings.push("open-meteo: ${e}") }
+        Result.Ok(pair2) => {
+            match pair2.1.clone() {
+                Option.Some(o) => {
+                    ok_count += 1u64
+                    let oo3: wxnow.core.Observation = o.clone()
+                    if wxnow.core.is_stale(oo3.observed_at, now, oo3.kind.clone()) { oo3.stale = true }
+                    if oo3.quality_flags.contains("stale cache") { warnings.push("open-meteo: showing stale cached data") }
+                    obs.push(oo3)
+                }
+                Option.None => {}
+            }
+        }
+    }
+    match aq_r {
+        Result.Err(e) => { fail_count += 1u64; warnings.push("open-meteo-aq: ${e}") }
+        Result.Ok(Option.Some(o)) => {
+            ok_count += 1u64
+            let oo4: wxnow.core.Observation = o.clone()
+            if wxnow.core.is_stale(oo4.observed_at, now, oo4.kind.clone()) { oo4.stale = true }
+            if oo4.quality_flags.contains("stale cache") { warnings.push("open-meteo-aq: showing stale cached data") }
+            obs.push(oo4)
+        }
+        Result.Ok(Option.None) => {}
+    }
+    match buoy_r {
+        Result.Err(e) => { fail_count += 1u64; warnings.push("buoy: ${e}") }
+        Result.Ok(Option.Some(o)) => {
+            ok_count += 1u64
+            let oo5: wxnow.core.Observation = o.clone()
+            if wxnow.core.is_stale(oo5.observed_at, now, oo5.kind.clone()) { oo5.stale = true }
+            if oo5.quality_flags.contains("stale cache") { warnings.push("buoy: showing stale cached data") }
+            obs.push(oo5)
+        }
+        Result.Ok(Option.None) => {}
+    }
+    match airnow_r {
+        Result.Err(e) => { fail_count += 1u64; warnings.push("airnow: ${e}") }
+        Result.Ok(Option.Some(o)) => {
+            ok_count += 1u64
+            let oo6: wxnow.core.Observation = o.clone()
+            if wxnow.core.is_stale(oo6.observed_at, now, oo6.kind.clone()) { oo6.stale = true }
+            if oo6.quality_flags.contains("stale cache") { warnings.push("airnow: showing stale cached data") }
+            obs.push(oo6)
+        }
+        Result.Ok(Option.None) => {}
+    }
+    match alerts_r {
+        Result.Err(e) => { fail_count += 1u64; warnings.push("nws-alerts: ${e}") }
+        Result.Ok(Option.Some(list)) => {
+            ok_count += 1u64
+            let deduped: Vec<wxnow.core.Alert> = dedupe_alerts(list)
+            for a in deduped {
+                alerts.push(a.clone())
+            }
+        }
+        Result.Ok(Option.None) => {}
+    }
+    match hazards_r {
+        Result.Err(e) => { fail_count += 1u64; warnings.push("sigmet: ${e}") }
+        Result.Ok(Option.Some(list)) => {
+            ok_count += 1u64
+            let deduped_h: Vec<wxnow.core.Alert> = dedupe_alerts(list)
+            for a in deduped_h {
+                hazards.push(a.clone())
+            }
+        }
+        Result.Ok(Option.None) => {}
+    }
+    match radar_r {
+        Result.Err(e) => { fail_count += 1u64; warnings.push("radar: ${e}") }
+        Result.Ok(Option.Some(r)) => {
+            ok_count += 1u64
+            radar_out = Option.Some(r.clone())
+        }
+        Result.Ok(Option.None) => {}
+    }
+    match tide_r {
+        Result.Err(e) => { fail_count += 1u64; warnings.push("tides: ${e}") }
+        Result.Ok(Option.Some(t)) => {
+            ok_count += 1u64
+            tide_out = Option.Some(t.clone())
+        }
+        Result.Ok(Option.None) => {}
+    }
+    match lightning_r {
+        Result.Err(e) => { fail_count += 1u64; warnings.push("lightning: ${e}") }
+        Result.Ok(Option.Some(l)) => {
+            ok_count += 1u64
+            lightning_out = Option.Some(l.clone())
+        }
+        Result.Ok(Option.None) => {}
+    }
+    if offline && obs.is_empty() && alerts.is_empty() && hazards.is_empty() {
+        warnings.push("offline: no cached data for this location")
+    }
+    // distant-station honesty warnings (metar + nws), mirroring engine.py
+    let metar_dist: Option<f64> = Option.None
+    let metar_id: str = ""
+    for o in obs.clone() {
+        if o.source_id == "metar" {
+            metar_dist = o.distance_km
+            match o.station.clone() {
+                Option.Some(st) => { metar_id = st.id.clone() }
+                Option.None => {}
+            }
+        }
+    }
+    match metar_dist {
+        Option.Some(d) => {
+            if pin.resolver != "icao" && pin.resolver != "iata" {
+                if d > FAR_KM {
+                    warnings.push("Nearest METAR ${metar_id} is ${std.text.fmt_f64_fixed_ties_even(d, 0u64)} km away — not using it as ground truth.")
+                } else if d > NEAR_KM {
+                    warnings.push("Nearest official station is ${wxnow.core.fmt_dist(Option.Some(d), cfg.units)} from your pin.")
+                }
+            }
+        }
+        Option.None => {}
+    }
+    for o in obs.clone() {
+        if o.source_id == "airnow" {
+            match o.distance_km {
+                Option.Some(d) => {
+                    if d > NEAR_KM {
+                        warnings.push("Nearest AirNow monitor is ${std.text.fmt_f64_fixed_ties_even(d, 1u64)} km from your pin.".clone())
+                    }
+                }
+                Option.None => {}
+            }
+        } else if o.source_id == "nws" || o.source_id == "buoy" {
+            let label: str = if o.source_id == "nws" {
+                "NWS station"
+            } else {
+                match o.station.clone() {
+                    Option.Some(st) => "Buoy ${st.id}".clone(),
+                    Option.None => "Buoy",
+                }
+            }
+            match o.distance_km {
+                Option.Some(d) => {
+                    if d > NEAR_KM && pin.resolver != "icao" && pin.resolver != "iata" {
+                        if d > FAR_KM {
+                            warnings.push("Nearest ${label} is ${std.text.fmt_f64_fixed_ties_even(d, 0u64)} km away — not using it as ground truth.")
+                        } else {
+                            warnings.push("Nearest ${label} is ${wxnow.core.fmt_dist(Option.Some(d), cfg.units)} from your pin.")
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+    }
+    let has_near_station: bool = false
+    let has_nowcast: bool = false
+    for o in obs.clone() {
+        if o.kind == "nowcast" { has_nowcast = true }
+        if o.kind == "observation" {
+            match o.distance_km {
+                Option.None => { has_near_station = true }
+                Option.Some(d) => {
+                    if d <= NEAR_KM { has_near_station = true }
+                }
+            }
+        }
+    }
+    if !has_near_station {
+        if has_nowcast {
+            warnings.push("No station within 40 km. Showing model nowcast.")
+        } else if obs.is_empty() {
+            warnings.push("No sources returned an observation.")
+        }
+    }
+    let primary: Option<str> = pick_primary(obs.clone(), cfg.primary.clone(), pin.clone())
+    let spreads: Vec<wxnow.core.Spread> = compute_spreads(obs.clone())
+    let (sun_alt, sun_az): (f64, f64) = wxnow.core.solar_position(pin.lat, pin.lon, now)
+    wxnow.core.Snapshot {
+        pin: pin.clone(),
+        fetched_at: now,
+        observations: obs.clone(),
+        primary_id: primary,
+        alerts: alerts.clone(),
+        hazards: hazards.clone(),
+        radar: radar_out.clone(),
+        tide: tide_out.clone(),
+        lightning: lightning_out.clone(),
+        sun_alt_deg: Option.Some(sun_alt),
+        sun_az_deg: Option.Some(sun_az),
+        warnings: warnings.clone(),
+        sources_ok: ok_count,
+        sources_total: ok_count + fail_count,
+        spreads: spreads,
+        offline: offline,
+        fill_aqi: cfg.fill_aqi.clone(),
+        fill_uv: cfg.fill_uv.clone(),
+        preset: cfg.preset.clone(),
+    }
+}
+
+
+test "classify queries" {
+    assert classify("") == "empty"
+    assert classify("36.2, -95.9") == "coords"
+    assert classify("KTUL") == "icao"
+    assert classify("TUL") == "iata"
+    assert classify("74133") == "zip"
+    assert classify("New York, NY") == "place"
+}
+
+test "coords parse and reject" {
+    match parse_coords("36.2, -95.9") {
+        Option.Some(c) => { assert c.0 > 36.0 && c.1 < -95.0 }
+        Option.None => { assert false }
+    }
+    assert parse_coords("200, 10") is Option.None
+    assert parse_coords("New York") is Option.None
+}
+
+test "primary pick prefers usable and skips aq-only" {
+    let pin: wxnow.core.Pin = wxnow.core.Pin { lat: 36.2, lon: -95.9, resolver: "coords" }
+    let metar: wxnow.core.Observation = wxnow.core.Observation { source_id: "metar", kind: "observation", temperature_c: Option.Some(20.0), distance_km: Option.Some(3.0) }
+    let aq: wxnow.core.Observation = wxnow.core.Observation { source_id: "open-meteo-aq", kind: "nowcast", aqi_us: Option.Some(42.0) }
+    let both: Vec<wxnow.core.Observation> = []
+    both.push(metar)
+    both.push(aq)
+    let picked: Option<str> = pick_primary(both, "open-meteo-aq", pin)
+    assert picked == .Some("metar")
+}
+
+test "spreads per field" {
+    let a: wxnow.core.Observation = wxnow.core.Observation { source_id: "metar", temperature_c: Option.Some(20.0), wind_mps: Option.Some(5.0), humidity_pct: Option.Some(50.0) }
+    let b: wxnow.core.Observation = wxnow.core.Observation { source_id: "nws", temperature_c: Option.Some(23.5), wind_mps: Option.Some(5.5), humidity_pct: Option.Some(55.0) }
+    let pair_obs: Vec<wxnow.core.Observation> = []
+    pair_obs.push(a)
+    pair_obs.push(b)
+    let spreads: Vec<wxnow.core.Spread> = compute_spreads(pair_obs)
+    assert spreads.len() == 3u64
+    assert spreads[0u64].conflict
+    assert !spreads[1u64].conflict
+}
+
+test "save_config lossless patch" {
+    provide { std.sys.MemFs } {
+        let path: str = "/cfg/config.toml"
+        let seed: str = "# mine\n[general]\ncontact = \"old@x.com\"\nextra = true\n\n[custom]\nfoo = 1\n"
+        let _m: bool = try { std.sys.Fs.make_dir_all("/cfg")?; true } catch { _ => false }
+        let _w0: bool = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(seed))?; true } catch { _ => false }
+        let cfg: Config = Config { path: Option.Some(path.clone()), contact: "new@x.com", favorites: ["KTUL"] }
+        save_config(cfg)
+        let out: str = std.sys.Fs.read_text(path.clone())?
+        assert out.contains("foo = 1")
+        assert out.contains("extra = true")
+        assert out.contains("# mine")
+        assert out.contains("contact = \"new@x.com\"")
+        assert !out.contains("old@x.com")
+        assert out.contains("[notify]")
+        assert out.contains("gust_kt = 40")
+        assert out.contains("[sources]")
+        assert out.contains("primary = \"metar\"")
+    }
+}
+
+test "json dom helpers" {
+    let v: std.json.Value = std.json.Value.parse(r#"{"a":{"value":101325},"b":"x","c":[1,2]}"#)?
+    assert jqf(v.clone(), "a") == .Some(101325.0)
+    assert js(v.clone(), "b") == .Some("x")
+    assert jf(v.clone(), "missing") is Option.None
+    match jat(v.clone(), 0u64) {
+        _ => {}
+    }
+}

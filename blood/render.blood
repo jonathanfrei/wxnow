@@ -1,0 +1,1060 @@
+namespace wxnow.render
+
+// Output skins: JSON contract, card, one-line, metrics, compare.
+// Mirrors src/wxnow/render/*.py. The card is plain text in the Blood build
+// (no ANSI color yet); layout and numbers follow the Python card.
+
+fn json_escape(s: str) -> str {
+    let out: str = ""
+    let hexd: [str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    for c in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else if c < 32u32 {
+            out.push("\\u00${hexd[(c / 16u32).to_u64()]}${hexd[(c % 16u32).to_u64()]}")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+fn jstr(s: str) -> str { "\"${json_escape(s)}\"" }
+
+fn jnum(v: Option<f64>) -> str {
+    match v {
+        Option.None => "null",
+        Option.Some(x) => {
+            if x != x || x == std.f64.INFINITY || x == -std.f64.INFINITY {
+                "null"
+            } else {
+                let s: str = ""
+                std.text.push_f64_shortest_compact(mut s, x)
+                s
+            }
+        }
+    }
+}
+
+fn jnum_raw(x: f64) -> str { jnum(Option.Some(x)) }
+
+fn jint(v: Option<i64>) -> str {
+    match v {
+        Option.None => "null",
+        Option.Some(x) => "${x}",
+    }
+}
+
+fn jstr_opt(v: Option<str>) -> str {
+    match v {
+        Option.None => "null",
+        Option.Some(s) => jstr(s.clone()),
+    }
+}
+
+fn jbool(v: Option<bool>) -> str {
+    match v {
+        Option.None => "null",
+        Option.Some(b) => if b { "true" } else { "false" },
+    }
+}
+
+fn jbool_plain(b: bool) -> str { if b { "true" } else { "false" } }
+
+fn jtime(v: Option<i64>) -> str {
+    match v {
+        Option.None => "null",
+        Option.Some(e) => jstr(wxnow.core.iso_utc(e)),
+    }
+}
+
+fn jstr_list(v: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for s in v {
+        parts.push(jstr(s.clone()))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn alert_json(a: wxnow.core.Alert) -> str {
+    "{\"id\":${jstr(a.id.clone())},\"event\":${jstr(a.event.clone())},\"headline\":${jstr(a.headline.clone())},\"severity\":${jstr(a.severity.clone())},\"onset\":${jtime(a.onset)},\"ends\":${jtime(a.ends)},\"source\":${jstr(a.source.clone())},\"contains_pin\":${jbool(a.contains_pin)}}"
+}
+
+fn alerts_json(list: Vec<wxnow.core.Alert>) -> str {
+    let parts: Vec<str> = []
+    for a in list {
+        parts.push(alert_json(a.clone()))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+fn station_json(st: wxnow.core.Station) -> str {
+    "{\"id\":${jstr(st.id.clone())},\"name\":${jstr(st.name.clone())},\"lat\":${jnum_raw(st.lat)},\"lon\":${jnum_raw(st.lon)},\"elevation_m\":${jnum(st.elevation_m)},\"kind\":${jstr(st.kind.clone())},\"official\":${jbool_plain(st.official)},\"auto\":${jbool_plain(st.auto)},\"provider\":${jstr_opt(st.provider.clone())}}"
+}
+
+fn observation_json(o: wxnow.core.Observation) -> str {
+    let station_s: str = match o.station.clone() {
+        Option.Some(st) => station_json(st.clone()),
+        Option.None => "null",
+    }
+    let wind_var_s: str = match o.wind_variable {
+        Option.Some(pair) => "[${pair.0},${pair.1}]",
+        Option.None => "null",
+    }
+    let cloud_parts: Vec<str> = []
+    for c in o.clouds.clone() {
+        let base_s: str = match c.base_ft {
+            Option.Some(f) => jnum_raw(f),
+            Option.None => "null",
+        }
+        cloud_parts.push("{\"cover\":${jstr(c.cover.clone())},\"base_ft\":${base_s}}")
+    }
+    let th_parts: Vec<str> = []
+    for p in o.temp_history.clone() {
+        th_parts.push("{\"at\":${jstr(wxnow.core.iso_utc(p.at))},\"value\":${jnum_raw(p.value)}}")
+    }
+    let ph_parts: Vec<str> = []
+    for p in o.pressure_history.clone() {
+        ph_parts.push("{\"at\":${jstr(wxnow.core.iso_utc(p.at))},\"value\":${jnum_raw(p.value)}}")
+    }
+    let out: str = ""
+    out.push("{")
+    out.push("\"source_id\":${jstr(o.source_id.clone())},")
+    out.push("\"source_label\":${jstr(o.source_label.clone())},")
+    out.push("\"kind\":${jstr(o.kind.clone())},")
+    out.push("\"kind_label\":${jstr(o.kind_label.clone())},")
+    out.push("\"fetched_at\":${jstr(wxnow.core.iso_utc(o.fetched_at))},")
+    out.push("\"observed_at\":${jtime(o.observed_at)},")
+    out.push("\"station\":${station_s},")
+    out.push("\"temperature_c\":${jnum(o.temperature_c)},")
+    out.push("\"apparent_c\":${jnum(o.apparent_c)},")
+    out.push("\"apparent_formula\":${jstr_opt(o.apparent_formula.clone())},")
+    out.push("\"dewpoint_c\":${jnum(o.dewpoint_c)},")
+    out.push("\"wetbulb_c\":${jnum(o.wetbulb_c)},")
+    out.push("\"humidity_pct\":${jnum(o.humidity_pct)},")
+    out.push("\"wind_mps\":${jnum(o.wind_mps)},")
+    out.push("\"wind_gust_mps\":${jnum(o.wind_gust_mps)},")
+    out.push("\"wind_dir_deg\":${jnum(o.wind_dir_deg)},")
+    out.push("\"wind_variable\":${wind_var_s},")
+    out.push("\"visibility_m\":${jnum(o.visibility_m)},")
+    out.push("\"ceiling_ft\":${jnum(o.ceiling_ft)},")
+    out.push("\"slp_hpa\":${jnum(o.slp_hpa)},")
+    out.push("\"station_pressure_hpa\":${jnum(o.station_pressure_hpa)},")
+    out.push("\"altimeter_inhg\":${jnum(o.altimeter_inhg)},")
+    out.push("\"pressure_tendency\":${jstr_opt(o.pressure_tendency.clone())},")
+    out.push("\"pressure_change_hpa\":${jnum(o.pressure_change_hpa)},")
+    out.push("\"wx_code\":${jstr_opt(o.wx_code.clone())},")
+    out.push("\"wx_text\":${jstr_opt(o.wx_text.clone())},")
+    out.push("\"condition\":${jstr_opt(o.condition.clone())},")
+    out.push("\"clouds\":[${std.text.join(cloud_parts, ",")}],")
+    out.push("\"cloud_cover_pct\":${jnum(o.cloud_cover_pct)},")
+    out.push("\"precip_mm\":${jnum(o.precip_mm)},")
+    out.push("\"precip_rate_mmh\":${jnum(o.precip_rate_mmh)},")
+    out.push("\"precip_1h_mm\":${jnum(o.precip_1h_mm)},")
+    out.push("\"precip_3h_mm\":${jnum(o.precip_3h_mm)},")
+    out.push("\"today_min_c\":${jnum(o.today_min_c)},")
+    out.push("\"today_max_c\":${jnum(o.today_max_c)},")
+    out.push("\"uv_index\":${jnum(o.uv_index)},")
+    out.push("\"aqi_us\":${jnum(o.aqi_us)},")
+    out.push("\"aqi_category\":${jstr_opt(o.aqi_category.clone())},")
+    out.push("\"pm25\":${jnum(o.pm25)},")
+    out.push("\"pm10\":${jnum(o.pm10)},")
+    out.push("\"o3\":${jnum(o.o3)},")
+    out.push("\"no2\":${jnum(o.no2)},")
+    out.push("\"co\":${jnum(o.co)},")
+    out.push("\"so2\":${jnum(o.so2)},")
+    out.push("\"solar_wm2\":${jnum(o.solar_wm2)},")
+    out.push("\"wave_height_m\":${jnum(o.wave_height_m)},")
+    out.push("\"water_temp_c\":${jnum(o.water_temp_c)},")
+    out.push("\"precip_onset_at\":${jtime(o.precip_onset_at)},")
+    out.push("\"precip_onset_kind\":${jstr_opt(o.precip_onset_kind.clone())},")
+    out.push("\"raw_metar\":${jstr_opt(o.raw_metar.clone())},")
+    let raw_payload_s: str = match o.raw_payload.clone() {
+        Option.Some(v) => v.encode(),
+        Option.None => "null",
+    }
+    out.push("\"raw_payload\":${raw_payload_s},")
+    out.push("\"quality_flags\":${jstr_list(o.quality_flags.clone())},")
+    out.push("\"temp_history\":[${std.text.join(th_parts, ",")}],")
+    out.push("\"pressure_history\":[${std.text.join(ph_parts, ",")}],")
+    out.push("\"distance_km\":${jnum(o.distance_km)},")
+    out.push("\"elev_delta_m\":${jnum(o.elev_delta_m)},")
+    out.push("\"bearing\":${jstr_opt(o.bearing.clone())},")
+    out.push("\"stale\":${jbool_plain(o.stale)},")
+    out.push("\"error\":${jstr_opt(o.error.clone())}")
+    out.push("}")
+    out
+}
+
+pub fn snapshot_json(s: wxnow.core.Snapshot) -> str {
+    let pin: wxnow.core.Pin = s.pin.clone()
+    let pin_s: str = "{\"query\":${jstr(pin.query.clone())},\"name\":${jstr(pin.name.clone())},\"lat\":${jnum_raw(pin.lat)},\"lon\":${jnum_raw(pin.lon)},\"elevation_m\":${jnum(pin.elevation_m)},\"timezone\":${jstr_opt(pin.timezone.clone())},\"resolver\":${jstr(pin.resolver.clone())},\"guessed\":${jbool_plain(pin.guessed)},\"locked_station\":${jstr_opt(pin.locked_station.clone())}}"
+    let fill_s: str = "{\"aqi\":${jstr(s.fill_aqi.clone())},\"uv\":${jstr(s.fill_uv.clone())}}"
+    let sun_s: str = "{\"alt_deg\":${jnum(s.sun_alt_deg)},\"az_deg\":${jnum(s.sun_az_deg)}}"
+    let radar_s: str = match s.radar.clone() {
+        Option.None => "null",
+        Option.Some(r) => "{\"source\":${jstr(r.source.clone())},\"station\":${jstr_opt(r.station.clone())},\"frame_at\":${jtime(r.frame_at)},\"age_secs\":${jnum(r.age_secs)},\"note\":${jstr(r.note.clone())},\"stale\":${jbool_plain(r.stale)},\"grid\":${jstr_opt(r.grid.clone())}}",
+    }
+    let tide_s: str = match s.tide.clone() {
+        Option.None => "null",
+        Option.Some(t) => "{\"station_id\":${jstr(t.station_id.clone())},\"station_name\":${jstr(t.station_name.clone())},\"distance_km\":${jnum_raw(t.distance_km)},\"water_level_m\":${jnum(t.water_level_m)},\"water_temp_c\":${jnum(t.water_temp_c)},\"next_event\":${jstr_opt(t.next_event.clone())},\"next_at\":${jtime(t.next_at)},\"observed_at\":${jtime(t.observed_at)}}",
+    }
+    let spread_parts: Vec<str> = []
+    for sp in s.spreads.clone() {
+        let vparts: Vec<str> = []
+        for (k2, v) in sp.values.clone() {
+            vparts.push("${jstr(k2.clone())}:${jnum_raw(v)}")
+        }
+        spread_parts.push("{\"field\":${jstr(sp.field.clone())},\"spread\":${jnum_raw(sp.spread_value)},\"threshold\":${jnum_raw(sp.threshold)},\"conflict\":${jbool_plain(sp.conflict)},\"values\":{${std.text.join(vparts, ",")}}}".clone())
+    }
+    let obs_parts: Vec<str> = []
+    for o in s.observations.clone() {
+        obs_parts.push(observation_json(o.clone()))
+    }
+    let out: str = ""
+    out.push("{")
+    out.push("\"pin\":${pin_s},")
+    out.push("\"fetched_at\":${jstr(wxnow.core.iso_utc(s.fetched_at))},")
+    out.push("\"primary\":${jstr_opt(s.primary_id.clone())},")
+    out.push("\"fill\":${fill_s},")
+    out.push("\"preset\":${jstr(s.preset.clone())},")
+    out.push("\"sources_ok\":${s.sources_ok},")
+    out.push("\"sources_total\":${s.sources_total},")
+    out.push("\"warnings\":${jstr_list(s.warnings.clone())},")
+    out.push("\"sun\":${sun_s},")
+    out.push("\"alerts\":${alerts_json(s.alerts.clone())},")
+    out.push("\"radar\":${radar_s},")
+    let lightning_s: str = match s.lightning.clone() {
+        Option.None => "null",
+        Option.Some(l) => "{\"source\":${jstr(l.source.clone())},\"count_20km\":${l.count_20km},\"count_40km\":${l.count_40km},\"nearest_km\":${jnum(l.nearest_km)},\"nearest_bearing\":${jstr_opt(l.nearest_bearing.clone())},\"last_at\":${jtime(l.last_at)},\"stale\":${jbool_plain(l.stale)},\"note\":${jstr(l.note.clone())}}",
+    }
+    out.push("\"lightning\":${lightning_s},")
+    out.push("\"hazards\":${alerts_json(s.hazards.clone())},")
+    out.push("\"tide\":${tide_s},")
+    out.push("\"spreads\":[${std.text.join(spread_parts, ",")}],")
+    out.push("\"observations\":[${std.text.join(obs_parts, ",")}]")
+    out.push("}")
+    out
+}
+
+pub fn render_json(s: wxnow.core.Snapshot, pretty: bool) -> str {
+    let compact: str = snapshot_json(s)
+    if !pretty { return compact }
+    let r: Option<str> = try { Option.Some(std.json.format_pretty(compact.clone())?) } catch { _ => Option.None }
+    match r {
+        Option.Some(p) => p,
+        Option.None => compact,
+    }
+}
+
+pub fn change_key(s: wxnow.core.Snapshot) -> str {
+    let out: str = "primary=${s.primary_id ?? ""};"
+    for o in s.observations.clone() {
+        out.push("${o.source_id}|${jnum(o.temperature_c)}|${jnum(o.dewpoint_c)}|${jnum(o.wind_mps)}|${jnum(o.wind_gust_mps)}|${jnum(o.wind_dir_deg)}|${jnum(o.slp_hpa)}|${o.wx_code ?? ""}|${o.observed_at ?? -1}|${jbool_plain(o.stale)};")
+    }
+    for a in s.alerts.clone() {
+        out.push("alert:${a.id}:${a.event};")
+    }
+    out
+}
+
+// ---- Card ----
+
+fn cp_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    for _c in s.chars() {
+        n += 1u64
+    }
+    n
+}
+
+fn pad_to(s: str, width: u64) -> str {
+    let n: u64 = cp_len(s.clone())
+    if n >= width { return s.clone() }
+    "${s}${std.text.repeat(" ", width - n)}"
+}
+
+fn truncate_cp(s: str, width: u64) -> str {
+    if cp_len(s.clone()) <= width { return s.clone() }
+    let out: str = ""
+    let count: u64 = 0u64
+    for c in s.chars() {
+        if count >= width { break }
+        out.push_scalar(c)
+        count += 1u64
+    }
+    out
+}
+
+fn wrap_line(s: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if width == 0u64 { return out }
+    let cur: str = ""
+    let count: u64 = 0u64
+    for c in s.chars() {
+        if count >= width {
+            out.push(cur.clone())
+            cur = ""
+            count = 0u64
+        }
+        cur.push_scalar(c)
+        count += 1u64
+    }
+    out.push(cur.clone())
+    out
+}
+
+fn clock_line(epoch: i64, offset_secs: i64) -> str {
+    let iso: str = wxnow.core.iso_utc(epoch + offset_secs)
+    let date_part: str = {
+        let v: view str = iso[0u64..10u64]
+        v.to_owned()
+    }
+    let time_part: str = {
+        let v2: view str = iso[11u64..16u64]
+        v2.to_owned()
+    }
+    "${date_part} ${time_part}"
+}
+
+fn pal_code(c: u32, bold: bool) -> str {
+    let r: u32 = (c / 65536u32) % 256u32
+    let g: u32 = (c / 256u32) % 256u32
+    let b: u32 = c % 256u32
+    if bold {
+        "\x1b[1;38;2;${r};${g};${b}m".clone()
+    } else {
+        "\x1b[38;2;${r};${g};${b}m".clone()
+    }
+}
+
+fn card_colorize(padded: str, plain: str, idx: i64, hero_idx: i64, snap: wxnow.core.Snapshot, pal: wxnow.core.OmarchyPal) -> str {
+    let reset: str = "\x1b[0m"
+    if idx == 0i64 {
+        return "${pal_code(pal.accent, true)}${padded}${reset}"
+    }
+    if plain.starts_with("● LIVE") {
+        let rest_v: view str = padded[3u64..padded.len()]
+        return "${pal_code(pal.green, false)}●${reset}${rest_v.to_owned()}"
+    }
+    if plain.starts_with("● OFFLINE") {
+        let rest_v2: view str = padded[3u64..padded.len()]
+        return "${pal_code(pal.urgent, false)}●${reset}${rest_v2.to_owned()}"
+    }
+    if idx == hero_idx && hero_idx >= 0i64 {
+        return "${pal_code(pal.yellow, true)}${padded}${reset}"
+    }
+    if plain == "SKY / CLOUD LAYERS" || plain == "WIND + PRECIP NOW" || plain.starts_with("SOURCE") || plain.starts_with("PRIMARY") {
+        return "${pal_code(pal.cyan, false)}${padded}${reset}"
+    }
+    if plain.starts_with("△") {
+        return "${pal_code(pal.urgent, true)}${padded}${reset}"
+    }
+    if plain == "sources agree within threshold" {
+        return "${pal_code(pal.muted, false)}${padded}${reset}"
+    }
+    if plain.starts_with("⚠") {
+        return "${pal_code(pal.urgent, true)}${padded}${reset}"
+    }
+    if snap.warnings.contains(plain.clone()) {
+        return "${pal_code(pal.yellow, false)}${padded}${reset}"
+    }
+    padded.clone()
+}
+
+pub fn render_card(s: wxnow.core.Snapshot, u: wxnow.core.Units, width_in: u64, offset_secs: i64, color: bool, show_raw: bool, pal: wxnow.core.OmarchyPal) -> str {
+    let width: u64 = width_in
+    if width > 100u64 { width = 100u64 }
+    if width < 40u64 { width = 40u64 }
+    let inner: u64 = width - 4u64
+    let lines: Vec<str> = []
+    let hero_idx: i64 = -1i64
+    let pin: wxnow.core.Pin = s.pin.clone()
+    let header: str = "${std.text.upper(pin.name.clone())}  ${wxnow.core.coords_str(pin.lat, pin.lon)}  ${clock_line(s.fetched_at, offset_secs)}"
+    if pin.guessed { header.push("  [IP guess]") }
+    lines.push(header)
+    let live: str = if s.offline { "OFFLINE" } else { "LIVE" }
+    lines.push("● ${live}  ·  ${s.sources_ok}/${s.sources_total} providers responding")
+    match s.primary() {
+        Option.None => {
+            let body: str = "No observation."
+            for w in s.warnings.clone() {
+                body.push(" ${w}")
+            }
+            lines.push(body)
+        }
+        Option.Some(pv) => {
+            let o: wxnow.core.Observation = pv.to_owned()
+            let nowcast: bool = o.kind != "observation"
+            let t: str = wxnow.core.fmt_temp(o.temperature_c, u, nowcast)
+            let feels: str = wxnow.core.fmt_temp(o.apparent_c, u, nowcast)
+            let dew: str = wxnow.core.fmt_temp(o.dewpoint_c, u, false)
+            let wb: str = wxnow.core.fmt_temp(o.wetbulb_c, u, false)
+            let tmin: str = wxnow.core.fmt_temp(o.today_min_c, u, false)
+            let tmax: str = wxnow.core.fmt_temp(o.today_max_c, u, false)
+            let glyph: str = wxnow.core.condition_glyph(o.clone())
+            let cond: str = o.condition.clone() ?? o.wx_text.clone() ?? "—"
+            lines.push("")
+            lines.push("${t}  ${glyph}  ${cond}")
+            hero_idx = (lines.len() - 1u64).to_i64()
+            lines.push("feels ${feels}   dew ${dew} · wet-bulb ${wb} · today obs ${tmin} / ${tmax}")
+            lines.push("")
+            match o.station.clone() {
+                Option.Some(st) => {
+                    lines.push("PRIMARY  ${st.id}  ${st.name}")
+                    lines.push(wxnow.core.station_offset_line(o.clone(), pin.clone(), u))
+                    let when_obs: str = match o.observed_at {
+                        Option.Some(at) => clock_line(at, offset_secs),
+                        Option.None => "—",
+                    }
+                    let age: str = wxnow.core.age_clock(o.observed_at, s.fetched_at, o.kind.clone(), o.stale, Option.Some(o.fetched_at))
+                    lines.push("${o.source_label}  ${when_obs}  ·  age ${age}")
+                    let flags_s: str = if o.quality_flags.is_empty() { "—" } else { std.text.join(o.quality_flags.clone(), " · ") }
+                    lines.push(flags_s)
+                }
+                Option.None => {
+                    lines.push("NOWCAST  Open-Meteo (no station)")
+                }
+            }
+            lines.push("")
+            let rh: str = match o.humidity_pct {
+                Option.Some(v) => "${std.text.fmt_f64_fixed_ties_even(v, 0u64)}%",
+                Option.None => "—",
+            }
+            let uv_s: str = "—"
+            let aqi_s: str = "—"
+            match s.filled_obs("uv_index") {
+                Option.Some(uv_o) => {
+                    let uvo: wxnow.core.Observation = uv_o.to_owned()
+                    match uvo.uv_index {
+                        Option.Some(uvv) => {
+                            uv_s = "${std.text.fmt_f64_fixed_ties_even(uvv, 0u64)} ${wxnow.core.uv_category(Option.Some(uvv)) ?? ""}".trim().clone()
+                            if uvo.kind != "observation" { uv_s.push(" · model") }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+            match s.filled_obs("aqi_us") {
+                Option.Some(aq_o) => {
+                    let aqo: wxnow.core.Observation = aq_o.to_owned()
+                    match aqo.aqi_us {
+                        Option.Some(aqv) => {
+                            aqi_s = "${std.text.fmt_f64_fixed_ties_even(aqv, 0u64)} ${aqo.aqi_category.clone() ?? ""}".trim().clone()
+                            if aqo.kind != "observation" { aqi_s.push(" · model") }
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+            let press_vals: Vec<f64> = []
+            for pp in o.pressure_history.clone() {
+                press_vals.push(pp.value)
+            }
+            let spark_s: str = if press_vals.is_empty() { "" } else { wxnow.core.spark(press_vals, 12u64) }
+            let block_hum: Vec<str> = ["humidity  ${rh}   pressure  ${wxnow.core.fmt_press(o.slp_hpa, u)}  ${o.pressure_tendency.clone() ?? "—"} ${spark_s}".clone()]
+            let block_wind: Vec<str> = ["wind  ${wxnow.core.fmt_wind(o.clone(), u)}   visibility  ${wxnow.core.fmt_vis(o.visibility_m, u)}  ${wxnow.core.vis_dots(o.visibility_m, 10u64)}".clone()]
+            let block_uv: Vec<str> = ["UV  ${uv_s}   AQI  ${aqi_s}".clone()]
+            let block_sky: Vec<str> = []
+            block_sky.push("SKY / CLOUD LAYERS")
+            if o.clouds.is_empty() {
+                block_sky.push("  CLR")
+            } else {
+                for c in o.clouds.clone() {
+                    block_sky.push("  ${truncate_cp(pad_to(c.cover.clone(), 4u64), 4u64)}  ${wxnow.core.fmt_height(c.base_ft, u)}")
+                }
+            }
+            let ceil_s: str = match o.ceiling_ft {
+                Option.Some(_) => wxnow.core.fmt_height(o.ceiling_ft, u),
+                Option.None => "unlimited",
+            }
+            let cover_s: str = match o.cloud_cover_pct {
+                Option.Some(v) => "${std.text.fmt_f64_fixed_ties_even(v, 0u64)}%",
+                Option.None => "—",
+            }
+            block_sky.push("  ceiling ${ceil_s}  cover ${cover_s}")
+            let precip_s: str = o.wx_text.clone() ?? "none"
+            let rate: f64 = o.precip_rate_mmh ?? 0.0
+            let last: f64 = o.precip_1h_mm ?? 0.0
+            let block_precip: Vec<str> = []
+            block_precip.push("WIND + PRECIP NOW")
+            let precip_line: str = "  precip ${precip_s}  ·  rate ${wxnow.core.fmt_precip(Option.Some(rate), u)}/h  ·  last 60m ${wxnow.core.fmt_precip(Option.Some(last), u)}"
+            block_precip.push(precip_line.clone())
+            match wxnow.core.precip_onset_phrase(o.clone(), s.fetched_at) {
+                Option.Some(ph) => { block_precip.push("  ${ph}") }
+                Option.None => {}
+            }
+            // Presets reorder the gauge blocks (Python PRESETS slots,
+            // bundled into composites here); sky/precip stay anchored.
+            let order: Vec<i64> = match s.preset.clone() {
+                "aviation" => [1i64, 0i64, 3i64, 2i64, 4i64],
+                "marine" => [1i64, 0i64, 2i64, 3i64, 4i64],
+                "running" => [2i64, 1i64, 0i64, 3i64, 4i64],
+                _ => [0i64, 1i64, 2i64, 3i64, 4i64],
+            }
+            for code in order.clone() {
+                if code == 0i64 {
+                    for l in block_hum.clone() { lines.push(l.clone()) }
+                } else if code == 1i64 {
+                    for l in block_wind.clone() { lines.push(l.clone()) }
+                } else if code == 2i64 {
+                    for l in block_uv.clone() { lines.push(l.clone()) }
+                } else if code == 3i64 {
+                    lines.push("")
+                    for l in block_sky.clone() { lines.push(l.clone()) }
+                    lines.push("")
+                } else {
+                    for l in block_precip.clone() { lines.push(l.clone()) }
+                }
+            }
+            lines.push("")
+            let compact: bool = width < 90u64
+            if compact {
+                lines.push("SOURCE TEMP WIND AGE")
+            } else {
+                lines.push("SOURCE${std.text.repeat(" ", 12u64)}TEMP${std.text.repeat(" ", 5u64)}WIND${std.text.repeat(" ", 9u64)}RH${std.text.repeat(" ", 5u64)}PRESS${std.text.repeat(" ", 8u64)}AGE")
+            }
+            for row in s.observations.clone() {
+                let rt: str = wxnow.core.fmt_temp(row.temperature_c, u, row.kind != "observation")
+                let rw: str = wxnow.core.fmt_wind(row.clone(), u)
+                let rrh: str = match row.humidity_pct {
+                    Option.Some(v) => "${std.text.fmt_f64_fixed_ties_even(v, 0u64)}%",
+                    Option.None => "—",
+                }
+                let rp: str = wxnow.core.fmt_press(row.slp_hpa, u)
+                let rage: str = wxnow.core.age_clock(row.observed_at, s.fetched_at, row.kind.clone(), row.stale, Option.Some(row.fetched_at))
+                if compact {
+                    lines.push("${truncate_cp(pad_to(row.source_label.clone(), 16u64), 16u64)} ${truncate_cp(pad_to(rt.clone(), 8u64), 8u64)} ${truncate_cp(pad_to(rw.clone(), 13u64), 13u64)} ${rage}")
+                } else {
+                    lines.push("${truncate_cp(pad_to(row.source_label.clone(), 18u64), 18u64)} ${truncate_cp(pad_to(rt.clone(), 8u64), 8u64)} ${truncate_cp(pad_to(rw.clone(), 13u64), 13u64)} ${truncate_cp(pad_to(rrh.clone(), 6u64), 6u64)} ${truncate_cp(pad_to(rp.clone(), 12u64), 12u64)} ${rage}")
+                }
+            }
+            lines.push("")
+            let conflict_line: str = ""
+            for sp in s.spreads.clone() {
+                if sp.conflict && sp.field == "temperature_c" {
+                    let delta: f64 = if u is wxnow.core.Units.Metric { sp.spread_value } else { sp.spread_value * wxnow.core.C_TO_F }
+                    let du: str = if u is wxnow.core.Units.Metric { "°C" } else { "°F" }
+                    let trusted: str = trusted_label(s.primary_id.clone())
+                    conflict_line = "△  temp ${std.text.fmt_f64_fixed_ties_even(delta, 0u64)}${du} across sources — ${trusted} trusted"
+                }
+            }
+            if conflict_line.is_empty() {
+                conflict_line = "sources agree within threshold"
+            }
+            lines.push(conflict_line)
+            if s.alerts.is_empty() {
+                lines.push("No alerts in effect for this point")
+            } else {
+                let ev_parts: Vec<str> = []
+                let ai: u64 = 0u64
+                while ai < s.alerts.len() && ai < 3u64 {
+                    ev_parts.push(s.alerts[ai].event.clone())
+                    ai += 1u64
+                }
+                lines.push("⚠  ${std.text.join(ev_parts, " · ")}")
+            }
+            for w in s.warnings.clone() {
+                lines.push(w.clone())
+            }
+            match s.radar.clone() {
+                Option.Some(r) => {
+                    lines.push(radar_context_line(r.clone(), pin.clone()))
+                }
+                Option.None => {}
+            }
+            match s.tide.clone() {
+                Option.Some(td) => {
+                    let lvl: str = match td.water_level_m {
+                        Option.Some(v) => "${std.text.fmt_f64_fixed_ties_even(v, 2u64)} m",
+                        Option.None => "—",
+                    }
+                    lines.push("tide ${td.station_id} · ${lvl} · ${td.next_event.clone() ?? "—"}")
+                }
+                Option.None => {}
+            }
+            match o.raw_metar.clone() {
+                Option.Some(raw) => {
+                    if show_raw && !raw.is_empty() { lines.push(raw.clone()) }
+                }
+                Option.None => {}
+            }
+        }
+    }
+    // box it
+    let title: str = "wxnow · atmospheric status"
+    let top_inner: str = "─ ${title} "
+    let top_dashes: u64 = width - 2u64 - cp_len(top_inner.clone())
+    let out: str = "┌${top_inner}${std.text.repeat("─", top_dashes)}┐\n"
+    let line_idx: i64 = -1i64
+    for line in lines.clone() {
+        line_idx += 1i64
+        for wrapped in wrap_line(line.clone(), inner) {
+            let padded: str = pad_to(wrapped.clone(), inner)
+            let shown: str = if color {
+                card_colorize(padded.clone(), line.clone(), line_idx, hero_idx, s.clone(), pal.clone())
+            } else {
+                padded.clone()
+            }
+            out.push("│ ${shown} │\n")
+        }
+    }
+    out.push("└${std.text.repeat("─", width - 2u64)}┘")
+    out
+}
+
+fn matrix_cell(s: str, width: u64) -> str {
+    truncate_cp(pad_to(s.clone(), width), width)
+}
+
+fn series_for_field(o: wxnow.core.Observation, field: str) -> Vec<wxnow.core.SeriesPoint> {
+    match field {
+        "pressure" => o.pressure_history.clone(),
+        _ => o.temp_history.clone(),
+    }
+}
+
+pub fn matrix_text(s: wxnow.core.Snapshot, u: wxnow.core.Units, field: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let pin: wxnow.core.Pin = s.pin.clone()
+    lines.push("wxnow · source matrix · ${pin.name} pin vs stations  ${wxnow.core.coords_str(pin.lat, pin.lon)}")
+    lines.push("")
+    let header: str = "${matrix_cell("Source", 19u64)}${matrix_cell("Kind", 12u64)}${matrix_cell("Age", 7u64)}${matrix_cell("Dist", 9u64)}${matrix_cell("Temp", 9u64)}${matrix_cell("Feels", 8u64)}${matrix_cell("Dew", 8u64)}${matrix_cell("RH", 5u64)}${matrix_cell("Wind", 13u64)}${matrix_cell("Gust", 5u64)}${matrix_cell("Vis", 10u64)}${matrix_cell("SLP", 10u64)}${matrix_cell("Wx", 12u64)}${matrix_cell("UV", 5u64)}${matrix_cell("AQI", 5u64)}"
+    lines.push(header)
+    let temp_conflict: bool = false
+    for sp in s.spreads.clone() {
+        if sp.conflict && sp.field == "temperature_c" { temp_conflict = true }
+    }
+    for o in s.observations.clone() {
+        let nowcast: bool = o.kind != "observation"
+        let mark: str = if s.primary_id.clone() == Option.Some(o.source_id.clone()) { "▸" } else { " " }
+        let temp_s: str = wxnow.core.fmt_temp(o.temperature_c, u, nowcast)
+        let temp_cell: str = if temp_conflict && !o.stale && o.temperature_c is Option.Some(_) { "${temp_s}△" } else { temp_s.clone() }
+        let feels_s: str = wxnow.core.fmt_temp(o.apparent_c, u, nowcast)
+        let dew_s: str = wxnow.core.fmt_temp(o.dewpoint_c, u, false)
+        let rh_s: str = match o.humidity_pct {
+            Option.Some(v) => "${std.text.fmt_f64_fixed_ties_even(v, 0u64)}",
+            Option.None => "—",
+        }
+        let (_wd, wspd_s, wgust_s, _wu): (str, str, str, str) = wxnow.core.fmt_wind_parts(o.clone(), u)
+        let wind_s: str = if o.wind_mps is Option.None { "—" } else { wxnow.core.fmt_wind(o.clone(), u) }
+        let vis_s: str = wxnow.core.fmt_vis(o.visibility_m, u)
+        let slp_s: str = wxnow.core.fmt_press(o.slp_hpa, u)
+        let wx_s: str = truncate_cp(o.wx_code.clone() ?? o.condition.clone() ?? "—", 12u64)
+        let uv_s2: str = match o.uv_index {
+            Option.Some(v) => "${std.text.fmt_f64_fixed_ties_even(v, 0u64)}",
+            Option.None => "—",
+        }
+        let aqi_s2: str = match o.aqi_us {
+            Option.Some(v) => "${std.text.fmt_f64_fixed_ties_even(v, 0u64)}",
+            Option.None => "—",
+        }
+        let dist_s: str = match o.distance_km {
+            Option.Some(d) => "${std.text.fmt_f64_fixed_ties_even(d, 1u64)}km",
+            Option.None => if nowcast { "grid" } else { "—" },
+        }
+        let age_s: str = wxnow.core.age_clock(o.observed_at, s.fetched_at, o.kind.clone(), o.stale, Option.Some(o.fetched_at))
+        let stale_mark: str = if o.stale { " (stale)" } else { "" }
+        lines.push("${mark} ${matrix_cell(o.source_label.clone(), 18u64)}${matrix_cell(o.kind_label.clone(), 12u64)}${matrix_cell(age_s.clone(), 7u64)}${matrix_cell(dist_s.clone(), 9u64)}${matrix_cell(temp_cell.clone(), 9u64)}${matrix_cell(feels_s.clone(), 8u64)}${matrix_cell(dew_s.clone(), 8u64)}${matrix_cell(rh_s.clone(), 5u64)}${matrix_cell(wind_s.clone(), 13u64)}${matrix_cell(wgust_s.clone(), 5u64)}${matrix_cell(vis_s.clone(), 10u64)}${matrix_cell(slp_s.clone(), 10u64)}${matrix_cell(wx_s.clone(), 12u64)}${matrix_cell(uv_s2.clone(), 5u64)}${matrix_cell(aqi_s2.clone(), 5u64)}${stale_mark}")
+    }
+    lines.push("")
+    let sel: Option<wxnow.core.Observation> = match s.primary() {
+        Option.Some(pv) => Option.Some(pv.to_owned()),
+        Option.None => Option.None,
+    }
+    match sel.clone() {
+        Option.Some(o) => {
+            lines.push("FIELD ${field}")
+            lines.push("${o.source_label} · observation history (not a forecast)")
+            let hist: Vec<wxnow.core.SeriesPoint> = series_for_field(o.clone(), field.clone())
+            if field == "temperature" || field == "pressure" {
+                if hist.is_empty() {
+                    lines.push("no measured history for this source")
+                } else {
+                    let vals: Vec<f64> = []
+                    for p in hist.clone() { vals.push(p.value) }
+                    lines.push(wxnow.core.spark(vals.clone(), 48u64))
+                    let first_p: wxnow.core.SeriesPoint = hist[0u64].clone()
+                    let last_p: wxnow.core.SeriesPoint = hist[hist.len() - 1u64].clone()
+                    lines.push("${slice_str(wxnow.core.iso_utc(first_p.at), 11u64, 16u64)} → ${slice_str(wxnow.core.iso_utc(last_p.at), 11u64, 16u64)}   ${std.text.fmt_f64_fixed_ties_even(first_p.value, 1u64)} → ${std.text.fmt_f64_fixed_ties_even(last_p.value, 1u64)}   observed only")
+                }
+            } else {
+                lines.push("no measured series for this field (not a forecast either)")
+            }
+            let elev_bits: Vec<str> = []
+            match pin.elevation_m {
+                Option.Some(_) => { elev_bits.push("Pin elevation ${wxnow.core.fmt_elev(pin.elevation_m, u)}") }
+                Option.None => {}
+            }
+            match o.station.clone() {
+                Option.Some(st) => {
+                    match st.elevation_m {
+                        Option.Some(_) => { elev_bits.push("station ${wxnow.core.fmt_elev(st.elevation_m, u)}") }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+            match o.elev_delta_m {
+                Option.Some(dv) => {
+                    let (cv, cu): (Option<f64>, str) = wxnow.core.conv_elev(Option.Some(dv), u)
+                    match cv {
+                        Option.Some(x) => {
+                            let sign: str = if x >= 0.0 { "+" } else { "" }
+                            elev_bits.push("${sign}${std.text.fmt_f64_fixed_ties_even(x, 0u64)} ${cu}")
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {}
+            }
+            if !elev_bits.is_empty() {
+                lines.push(std.text.join(elev_bits.clone(), "  ·  "))
+            }
+        }
+        Option.None => {
+            lines.push("FIELD ${field}")
+            lines.push("no data")
+        }
+    }
+    if !s.hazards.is_empty() {
+        lines.push("")
+        lines.push("ACTIVE HAZARDS AT PIN")
+        for h in s.hazards.clone() {
+            lines.push(h.event.clone())
+        }
+    }
+    lines.clone()
+}
+
+fn slice_str(s: str, a: u64, b: u64) -> str {
+    if a >= s.len() || b > s.len() || a > b { return "" }
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+fn trusted_label(primary_id: Option<str>) -> str {
+    match primary_id {
+        Option.None => "primary",
+        Option.Some(pid) => {
+            match pid.clone() {
+                "metar" => "METAR",
+                "nws" => "NWS",
+                "open-meteo" => "Open-Meteo",
+                other => other.clone(),
+            }
+        }
+    }
+}
+
+fn radar_context_line(r: wxnow.core.RadarSnap, pin: wxnow.core.Pin) -> str {
+    let rage: str = "—"
+    match r.age_secs {
+        Option.Some(a) => {
+            let m: i64 = (a / 60.0).to_i64()
+            if m > 0i64 { rage = "${m}m ago" } else { rage = "${a.to_i64()}s ago" }
+        }
+        Option.None => {}
+    }
+    let rst: str = r.station.clone() ?? pin.radar_station.clone() ?? "radar"
+    if rst.trim().is_empty() { rst = "radar" }
+    let line: str = "radar ${rst} · ${rage}"
+    if r.stale { line.push("  STALE") }
+    line
+}
+
+// ---- One-line ----
+
+pub fn render_oneline(s: wxnow.core.Snapshot, u: wxnow.core.Units, fmt: str) -> str {
+    match s.primary() {
+        Option.None => {
+            let text: str = "${s.pin.name}: no observation"
+            if fmt == "waybar" {
+                return "{\"text\":${jstr(text.clone())},\"class\":\"wxnow-empty\",\"tooltip\":\"wxnow: no observation\"}"
+            }
+            text.clone()
+        }
+        Option.Some(pv) => {
+            let o: wxnow.core.Observation = pv.to_owned()
+            let t: str = wxnow.core.fmt_temp(o.temperature_c, u, o.kind != "observation")
+            let w: str = wxnow.core.fmt_wind(o.clone(), u)
+            let cond: str = o.condition.clone() ?? o.wx_text.clone() ?? ""
+            let age: str = wxnow.core.age_clock(o.observed_at, s.fetched_at, o.kind.clone(), o.stale, Option.Some(o.fetched_at))
+            let flag: str = ""
+            let any_conflict: bool = false
+            for sp in s.spreads.clone() {
+                if sp.conflict { any_conflict = true }
+            }
+            if any_conflict { flag = " △" }
+            let alert_flag: str = ""
+            if !s.alerts.is_empty() { alert_flag = " ⚠" }
+            let text: str = "${s.pin.name}  ${t}  ${cond}  ${w}  ${o.source_label} ${age}${flag}${alert_flag}"
+            if fmt == "tmux" {
+                return text.replace(" △", " #[fg=yellow]△#[default]").replace(" ⚠", " #[fg=red]⚠#[default]")
+            }
+            if fmt == "polybar" {
+                return text.replace(" △", " %{F#ffff00}△%{F-}").replace(" ⚠", " %{F#ff0000}⚠%{F-}")
+            }
+            if fmt == "waybar" {
+                let cls: str = "wxnow"
+                if !s.alerts.is_empty() { cls.push(" wxnow-alert") }
+                if any_conflict { cls.push(" wxnow-conflict") }
+                return "{\"text\":${jstr("${t} ${cond}")},\"tooltip\":${jstr(text.clone())},\"class\":${jstr(cls)}}"
+            }
+            text.clone()
+        }
+    }
+}
+
+// ---- Metrics ----
+
+fn esc_label(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+pub fn render_metrics(s: wxnow.core.Snapshot) -> str {
+    let out: str = ""
+    out.push("# HELP wxnow_temperature_celsius Observation temperature.\n")
+    out.push("# TYPE wxnow_temperature_celsius gauge\n")
+    out.push("# HELP wxnow_humidity_percent Relative humidity.\n")
+    out.push("# TYPE wxnow_humidity_percent gauge\n")
+    out.push("# HELP wxnow_wind_meters_per_second Sustained wind speed.\n")
+    out.push("# TYPE wxnow_wind_meters_per_second gauge\n")
+    out.push("# HELP wxnow_pressure_hpa Sea-level pressure.\n")
+    out.push("# TYPE wxnow_pressure_hpa gauge\n")
+    out.push("# HELP wxnow_aqi_us US AQI.\n")
+    out.push("# TYPE wxnow_aqi_us gauge\n")
+    out.push("# HELP wxnow_uv_index UV index.\n")
+    out.push("# TYPE wxnow_uv_index gauge\n")
+    out.push("# HELP wxnow_observation_age_seconds Age of the reading.\n")
+    out.push("# TYPE wxnow_observation_age_seconds gauge\n")
+    for o in s.observations.clone() {
+        let station_id: str = o.source_id.clone()
+        match o.station.clone() {
+            Option.Some(st) => { station_id = st.id.clone() }
+            Option.None => {}
+        }
+        let lab: str = "station=\"${esc_label(station_id.clone())}\",source=\"${esc_label(o.source_id.clone())}\",kind=\"${esc_label(o.kind.clone())}\""
+        match o.temperature_c {
+            Option.Some(v) => { out.push("wxnow_temperature_celsius{${lab}} ${std.text.fmt_f64_fixed_ties_even(v, 3u64)}\n") }
+            Option.None => {}
+        }
+        match o.humidity_pct {
+            Option.Some(v) => { out.push("wxnow_humidity_percent{${lab}} ${std.text.fmt_f64_fixed_ties_even(v, 3u64)}\n") }
+            Option.None => {}
+        }
+        match o.wind_mps {
+            Option.Some(v) => { out.push("wxnow_wind_meters_per_second{${lab}} ${std.text.fmt_f64_fixed_ties_even(v, 3u64)}\n") }
+            Option.None => {}
+        }
+        match o.slp_hpa {
+            Option.Some(v) => { out.push("wxnow_pressure_hpa{${lab}} ${std.text.fmt_f64_fixed_ties_even(v, 3u64)}\n") }
+            Option.None => {}
+        }
+        match o.aqi_us {
+            Option.Some(v) => { out.push("wxnow_aqi_us{${lab}} ${std.text.fmt_f64_fixed_ties_even(v, 3u64)}\n") }
+            Option.None => {}
+        }
+        match o.uv_index {
+            Option.Some(v) => { out.push("wxnow_uv_index{${lab}} ${std.text.fmt_f64_fixed_ties_even(v, 3u64)}\n") }
+            Option.None => {}
+        }
+        match o.observed_at {
+            Option.Some(at) => {
+                let age: i64 = s.fetched_at - at
+                if age < 0i64 { age = 0i64 }
+                out.push("wxnow_observation_age_seconds{${lab}} ${age}\n")
+            }
+            Option.None => {}
+        }
+    }
+    out.push("# EOF\n")
+    out
+}
+
+// ---- Compare + mosaic ----
+
+fn pad_end(s: str, width: u64) -> str { pad_to(s.clone(), width) }
+
+fn compare_row(label: str, va: str, vb: str) -> str {
+    let line: str = "${truncate_cp(pad_to(label.clone(), 12u64), 12u64)} ${pad_end(truncate_cp(va.clone(), 16u64), 16u64)} ${pad_end(truncate_cp(vb.clone(), 16u64), 16u64)}"
+    if va != vb { line.push("  △") }
+    line
+}
+
+fn cmp_temp(o: Option<wxnow.core.Observation>, u: wxnow.core.Units) -> str {
+    match o {
+        Option.None => "—",
+        Option.Some(x) => wxnow.core.fmt_temp(x.temperature_c, u, x.kind != "observation"),
+    }
+}
+
+fn cmp_wind(o: Option<wxnow.core.Observation>, u: wxnow.core.Units) -> str {
+    match o {
+        Option.None => "—",
+        Option.Some(x) => wxnow.core.fmt_wind(x.clone(), u),
+    }
+}
+
+fn cmp_rh(o: Option<wxnow.core.Observation>) -> str {
+    match o {
+        Option.None => "—",
+        Option.Some(x) => {
+            match x.humidity_pct {
+                Option.Some(v) => "${std.text.fmt_f64_fixed_ties_even(v, 0u64)}%",
+                Option.None => "—",
+            }
+        }
+    }
+}
+
+fn cmp_press(o: Option<wxnow.core.Observation>, u: wxnow.core.Units) -> str {
+    match o {
+        Option.None => "—",
+        Option.Some(x) => wxnow.core.fmt_press(x.slp_hpa, u),
+    }
+}
+
+fn cmp_wx(o: Option<wxnow.core.Observation>) -> str {
+    match o {
+        Option.None => "—",
+        Option.Some(x) => truncate_cp(x.condition.clone() ?? x.wx_text.clone() ?? "—", 16u64),
+    }
+}
+
+fn cmp_age(o: Option<wxnow.core.Observation>, fetched_at: i64) -> str {
+    match o {
+        Option.None => "—",
+        Option.Some(x) => wxnow.core.age_clock(x.observed_at, fetched_at, x.kind.clone(), x.stale, Option.Some(x.fetched_at)),
+    }
+}
+
+fn cmp_src(o: Option<wxnow.core.Observation>) -> str {
+    match o {
+        Option.None => "—",
+        Option.Some(x) => x.source_label.clone(),
+    }
+}
+
+pub fn render_compare(a: wxnow.core.Snapshot, b: wxnow.core.Snapshot, u: wxnow.core.Units) -> str {
+    let pa: Option<wxnow.core.Observation> = match a.primary() {
+        Option.Some(v) => Option.Some(v.to_owned()),
+        Option.None => Option.None,
+    }
+    let pb: Option<wxnow.core.Observation> = match b.primary() {
+        Option.Some(v) => Option.Some(v.to_owned()),
+        Option.None => Option.None,
+    }
+    let out: str = ""
+    out.push("${pad_end(truncate_cp(a.pin.name.clone(), 28u64), 28u64)}  ${b.pin.name}\n")
+    out.push("${std.text.fmt_f64_fixed_ties_even(a.pin.lat, 3u64)},${std.text.fmt_f64_fixed_ties_even(a.pin.lon, 3u64)}           ${std.text.fmt_f64_fixed_ties_even(b.pin.lat, 3u64)},${std.text.fmt_f64_fixed_ties_even(b.pin.lon, 3u64)}\n")
+    out.push("\n")
+    out.push("${compare_row("source", cmp_src(pa.clone()), cmp_src(pb.clone()))}\n")
+    out.push("${compare_row("temp", cmp_temp(pa.clone(), u), cmp_temp(pb.clone(), u))}\n")
+    out.push("${compare_row("wind", cmp_wind(pa.clone(), u), cmp_wind(pb.clone(), u))}\n")
+    out.push("${compare_row("RH", cmp_rh(pa.clone()), cmp_rh(pb.clone()))}\n")
+    out.push("${compare_row("pressure", cmp_press(pa.clone(), u), cmp_press(pb.clone(), u))}\n")
+    out.push("${compare_row("wx", cmp_wx(pa.clone()), cmp_wx(pb.clone()))}\n")
+    out.push("${compare_row("age", cmp_age(pa.clone(), a.fetched_at), cmp_age(pb.clone(), b.fetched_at))}\n")
+    let aa: str = if a.alerts.is_empty() { "none" } else { a.alerts[0u64].event.clone() }
+    let ab: str = if b.alerts.is_empty() { "none" } else { b.alerts[0u64].event.clone() }
+    out.push("${compare_row("alert", aa.clone(), ab.clone())}\n")
+    out
+}
+
+pub fn mosaic_line(s: wxnow.core.Snapshot, u: wxnow.core.Units) -> str {
+    match s.primary() {
+        Option.None => "${s.pin.name}  no obs",
+        Option.Some(pv) => {
+            let o: wxnow.core.Observation = pv.to_owned()
+            let t: str = wxnow.core.fmt_temp(o.temperature_c, u, o.kind != "observation")
+            let age: str = wxnow.core.age_clock(o.observed_at, s.fetched_at, o.kind.clone(), o.stale, Option.Some(o.fetched_at))
+            let flag: str = ""
+            if !s.alerts.is_empty() { flag = "  ⚠" }
+            "${s.pin.name}  ${t}  ${o.source_label}  ${age}${flag}"
+        }
+    }
+}
+
+test "json keys contract" {
+    let pin: wxnow.core.Pin = wxnow.core.Pin { query: "KTUL", name: "KTUL · Tulsa", lat: 36.2, lon: -95.9, resolver: "icao" }
+    let obs: wxnow.core.Observation = wxnow.core.Observation {
+        source_id: "metar",
+        source_label: "METAR KTUL",
+        kind: "observation",
+        kind_label: "ASOS official",
+        fetched_at: 1750000000i64,
+        observed_at: Option.Some(1749999000i64),
+        temperature_c: Option.Some(20.0),
+    }
+    let obs_list: Vec<wxnow.core.Observation> = []
+    obs_list.push(obs)
+    let snap: wxnow.core.Snapshot = wxnow.core.Snapshot {
+        pin: pin,
+        fetched_at: 1750000000i64,
+        observations: obs_list,
+        primary_id: Option.Some("metar"),
+    }
+    let text: str = snapshot_json(snap.clone())
+    let v: std.json.Value = std.json.Value.parse(text.clone())?
+    let keys: Vec<str> = ["pin", "fetched_at", "primary", "fill", "preset", "sources_ok", "sources_total", "warnings", "sun", "alerts", "radar", "lightning", "hazards", "tide", "spreads", "observations"]
+    for k in keys {
+        assert wxnow.fetch.jget(v.clone(), k.clone()) is Option.Some(_)
+    }
+    assert wxnow.fetch.js(v.clone(), "primary") == .Some("metar")
+}
+
+test "card fits narrow width" {
+    let pin: wxnow.core.Pin = wxnow.core.Pin { query: "KTUL", name: "KTUL · Tulsa International Airport With A Rather Long Name", lat: 36.2, lon: -95.9, resolver: "icao" }
+    let obs: wxnow.core.Observation = wxnow.core.Observation {
+        source_id: "metar",
+        source_label: "METAR KTUL",
+        kind: "observation",
+        kind_label: "ASOS official",
+        fetched_at: 1750000000i64,
+        observed_at: Option.Some(1749999000i64),
+        temperature_c: Option.Some(20.0),
+        raw_metar: Option.Some("METAR KTUL 311553Z 22006KT 10SM FEW250 33/19 A3004 RMK AO2 SLP162 T03280189 EXTRAORDINARYLONGTOKENWITHOUTSPACES1234567890ABCDEFGHIJ"),
+    }
+    let obs_list: Vec<wxnow.core.Observation> = []
+    obs_list.push(obs)
+    let snap: wxnow.core.Snapshot = wxnow.core.Snapshot { pin: pin, fetched_at: 1750000000i64, observations: obs_list, primary_id: Option.Some("metar") }
+    let card: str = render_card(snap.clone(), wxnow.core.Units.Imperial, 60u64, 0i64, false, true, wxnow.core.OmarchyPal {})
+    for line in card.lines() {
+        assert cp_len(line.clone()) <= 60u64
+    }
+}
+
+test "oneline plain and waybar" {
+    let pin: wxnow.core.Pin = wxnow.core.Pin { query: "KTUL", name: "Tulsa", lat: 36.2, lon: -95.9 }
+    let obs: wxnow.core.Observation = wxnow.core.Observation {
+        source_id: "metar",
+        source_label: "METAR KTUL",
+        kind: "observation",
+        kind_label: "official",
+        fetched_at: 1750000000i64,
+        observed_at: Option.Some(1750000000i64),
+        temperature_c: Option.Some(21.37),
+        condition: Option.Some("Clear"),
+        wind_mps: Option.Some(3.09),
+        wind_dir_deg: Option.Some(220.0),
+    }
+    let obs_list: Vec<wxnow.core.Observation> = []
+    obs_list.push(obs)
+    let snap: wxnow.core.Snapshot = wxnow.core.Snapshot { pin: pin, fetched_at: 1750000000i64, observations: obs_list, primary_id: Option.Some("metar") }
+    let line: str = render_oneline(snap.clone(), wxnow.core.Units.Imperial, "plain")
+    assert line.contains("Tulsa")
+    assert line.contains("70°F")
+    let wb: str = render_oneline(snap.clone(), wxnow.core.Units.Imperial, "waybar")
+    let _wbv: std.json.Value = std.json.Value.parse(wb.clone())?
+}

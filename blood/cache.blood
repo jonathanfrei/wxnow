@@ -1,0 +1,579 @@
+namespace wxnow.fetch
+
+// HTTP fetch + disk cache. Mirrors src/wxnow/http.py + cache.py semantics:
+// shared on-disk format with the Python build ({sha256(url)}.json holding
+// {"url","fetched_at","etag","body","text"} under ~/.cache/wxnow/http), so
+// every implementation warms the same cache. Byte blobs (radar tiles) use
+// {sha}.bin + {sha}.meta.json sidecars, also Python-compatible.
+
+pub struct JsonHit {
+    pub value: Option<std.json.Value> = Option.None,
+    pub text: str = "",
+    pub stale: bool = false,
+    pub fetched_at: i64 = 0,
+}
+
+pub struct CacheEntry {
+    pub url: str = "",
+    pub fetched_at: i64 = 0,
+    pub etag: Option<str> = Option.None,
+    pub body: Option<std.json.Value> = Option.None,
+    pub text: str = "",
+}
+
+struct RawResp {
+    pub status: u16 = 0,
+    pub etag: Option<str> = Option.None,
+    pub retry_after: Option<str> = Option.None,
+    pub body: Vec<u8> = [],
+}
+
+pub fn sha256_hex(s: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(s))
+    let digits: [str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out: str = ""
+    for b in digest {
+        out.push(digits[(b / 16u8).to_u64()])
+        out.push(digits[(b % 16u8).to_u64()])
+    }
+    out
+}
+
+pub fn cache_secret_url(url: str) -> bool {
+    url.contains("API_KEY") || url.contains("api_key") || url.contains("client_secret") || url.contains("client_id")
+}
+
+pub fn cache_dir_of(cfg: Config) -> Option<str> {
+    cfg.cache_dir.clone()
+}
+
+fn json_escape_local(s: str) -> str {
+    let out: str = ""
+    let hexd: [str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    for c in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else if c < 32u32 {
+            out.push("\\u00${hexd[(c / 16u32).to_u64()]}${hexd[(c % 16u32).to_u64()]}")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+fn fmt_f64_local(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    s
+}
+
+pub fn cache_entry_serialize(url: str, fetched_at: i64, etag: Option<str>, body: Option<std.json.Value>, text: str) -> str {
+    let etag_s: str = match etag.clone() {
+        Option.Some(e) => "\"${json_escape_local(e)}\"".clone(),
+        Option.None => "null",
+    }
+    let body_s: str = match body.clone() {
+        Option.Some(v) => v.encode(),
+        Option.None => "null",
+    }
+    "{\"url\":\"${json_escape_local(url.clone())}\",\"fetched_at\":${fmt_f64_local(fetched_at.to_f64())},\"etag\":${etag_s},\"body\":${body_s},\"text\":\"${json_escape_local(text.clone())}\"}"
+}
+
+pub fn cache_entry_parse(text: str) -> Option<CacheEntry> {
+    let v: std.json.Value = match parse_json_text(text.clone()) {
+        Option.Some(x) => x,
+        Option.None => { return Option.None }
+    }
+    let url_s: str = match js(v.clone(), "url") {
+        Option.Some(u) => u,
+        Option.None => { return Option.None }
+    }
+    let fetched: i64 = match jf(v.clone(), "fetched_at") {
+        Option.Some(f) => f.to_i64(),
+        Option.None => 0i64,
+    }
+    let body_v: Option<std.json.Value> = match jget(v.clone(), "body") {
+        Option.Some(b) => {
+            if b.is_null() { Option.None } else { Option.Some(b.clone()) }
+        }
+        Option.None => Option.None,
+    }
+    Option.Some(CacheEntry {
+        url: url_s,
+        fetched_at: fetched,
+        etag: js(v.clone(), "etag"),
+        body: body_v,
+        text: js(v.clone(), "text") ?? "",
+    })
+}
+
+fn cache_read(url: str, cfg: Config) -> Option<CacheEntry> needs { std.sys.Fs } {
+    if cache_secret_url(url.clone()) { return Option.None }
+    let dir: str = match cache_dir_of(cfg.clone()) {
+        Option.Some(d) => d,
+        Option.None => { return Option.None }
+    }
+    let path: str = "${dir}/${sha256_hex(url.clone())}.json"
+    let text: str = try { std.sys.Fs.read_text(path.clone())? } catch { _ => { return Option.None } }
+    let entry: CacheEntry = match cache_entry_parse(text.clone()) {
+        Option.Some(e) => e,
+        Option.None => { return Option.None }
+    }
+    if entry.url != url { return Option.None }
+    Option.Some(entry)
+}
+
+fn cache_write(url: str, body: Option<std.json.Value>, text: str, etag: Option<str>, now: i64, cfg: Config) needs { std.sys.Fs } {
+    if cache_secret_url(url.clone()) { return () }
+    let dir: str = match cache_dir_of(cfg.clone()) {
+        Option.Some(d) => d,
+        Option.None => { return () }
+    }
+    let made: bool = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+    if !made { return () }
+    let path: str = "${dir}/${sha256_hex(url.clone())}.json"
+    let payload: str = cache_entry_serialize(url.clone(), now, etag.clone(), body.clone(), text.clone())
+    let _w: bool = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(payload.clone()))?; true } catch { _ => false }
+}
+
+fn cache_remove_file(path: str) -> () needs { std.sys.Fs } {
+    let _r: bool = try { std.sys.Fs.remove(path.clone())?; true } catch { _ => false }
+}
+
+pub fn cache_prune(cfg: Config) needs { std.sys.Fs, std.sys.Clock } {
+    let dir: str = match cache_dir_of(cfg.clone()) {
+        Option.Some(d) => d,
+        Option.None => { return () }
+    }
+    let now: i64 = now_epoch()
+    let listing: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir.clone())? } catch { _ => [] }
+    let names: Vec<str> = []
+    for e in listing.clone() {
+        names.push(e.name.clone())
+    }
+    // JSON entries: age out past 7 days, drop unparsable (like Python prune).
+    let live: Vec<(str, i64)> = []
+    for name in names.clone() {
+        if name.ends_with(".meta.json") || !name.ends_with(".json") { continue }
+        let path: str = "${dir}/${name}"
+        let fetched: i64 = try {
+            let text: str = std.sys.Fs.read_text(path.clone())?
+            match cache_entry_parse(text.clone()) {
+                Option.Some(ent) => ent.fetched_at,
+                Option.None => -1i64,
+            }
+        } catch { _ => -1i64 }
+        if fetched < 0i64 || now - fetched > 604800i64 {
+            cache_remove_file(path.clone())
+            let stem: str = slice_str(name.clone(), 0u64, name.len() - 5u64)
+            cache_remove_file("${dir}/${stem}.bin".clone())
+            cache_remove_file("${dir}/${stem}.meta.json".clone())
+        } else {
+            live.push((name.clone(), fetched))
+        }
+    }
+    // Byte blobs age out through their sidecar; a .bin with no sidecar is a
+    // half-finished write and is dropped (Python prune, fixed semantics).
+    for name in names.clone() {
+        if name.ends_with(".meta.json") {
+            let stem: str = slice_str(name.clone(), 0u64, name.len() - 10u64)
+            let mpath: str = "${dir}/${name}"
+            let fetched2: i64 = try {
+                let mtext: str = std.sys.Fs.read_text(mpath.clone())?
+                match parse_json_text(mtext.clone()) {
+                    Option.Some(mv) => match jf(mv.clone(), "fetched_at") {
+                        Option.Some(f) => f.to_i64(),
+                        Option.None => -1i64,
+                    },
+                    Option.None => -1i64,
+                }
+            } catch { _ => -1i64 }
+            if fetched2 < 0i64 || now - fetched2 > 604800i64 {
+                cache_remove_file(mpath.clone())
+                cache_remove_file("${dir}/${stem}.bin".clone())
+            }
+        } else if name.ends_with(".bin") {
+            let stem2: str = slice_str(name.clone(), 0u64, name.len() - 4u64)
+            if !names.contains("${stem2}.meta.json".clone()) {
+                cache_remove_file("${dir}/${name}".clone())
+            }
+        }
+    }
+    // Cap at 500 JSON entries, oldest first.
+    let remaining: Vec<(str, i64)> = live.clone()
+    while remaining.len() > 500u64 {
+        let mut_idx: u64 = 0u64
+        let mut_oldest: i64 = remaining[0u64].1
+        let scan: u64 = 0u64
+        while scan < remaining.len() {
+            if remaining[scan].1 < mut_oldest {
+                mut_oldest = remaining[scan].1
+                mut_idx = scan
+            }
+            scan += 1u64
+        }
+        let victim: str = remaining[mut_idx].0.clone()
+        cache_remove_file("${dir}/${victim}".clone())
+        let stem3: str = slice_str(victim.clone(), 0u64, victim.len() - 5u64)
+        cache_remove_file("${dir}/${stem3}.bin".clone())
+        cache_remove_file("${dir}/${stem3}.meta.json".clone())
+        let _rm: bool = try { remaining.remove(mut_idx)?; true } catch { _ => false }
+    }
+}
+
+pub fn cache_maybe_prune(cfg: Config) needs { std.sys.Fs, std.sys.Clock } {
+    let dir: str = match cache_dir_of(cfg.clone()) {
+        Option.Some(d) => d,
+        Option.None => { return () }
+    }
+    let listing: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir.clone())? } catch { _ => [] }
+    if listing.len() > 550u64 {
+        cache_prune(cfg.clone())
+    }
+}
+
+fn is_transient_err(e: str) -> bool {
+    // Blood TLS is early pre-alpha; a truncated handshake is transient.
+    e.contains("tls") || e.contains("Truncated") || e.contains("Timeout") || e.contains("timed out")
+}
+
+fn http_raw(url: str, cfg: Config, etag: Option<str>, accept: str, total_ms: u64) -> Result<RawResp, str> needs { http.Client } {
+    let ua: str = user_agent(cfg)
+    let req0: http.ClientRequest = http.ClientRequest.get(url.clone())
+    let r1: Option<http.ClientRequest> = try { Option.Some(req0.with_header("User-Agent", ua.clone())?) } catch { _ => Option.None }
+    let req1: http.ClientRequest = match r1 {
+        Option.Some(r) => r,
+        Option.None => http.ClientRequest.get(url.clone()),
+    }
+    let r2: Option<http.ClientRequest> = try { Option.Some(req1.with_header("Accept", accept.clone())?) } catch { _ => Option.None }
+    let req2: http.ClientRequest = match r2 {
+        Option.Some(r) => r,
+        Option.None => http.ClientRequest.get(url.clone()),
+    }
+    let r3: Option<http.ClientRequest> = try { Option.Some(req2.with_header("Accept-Encoding", "identity")?) } catch { _ => Option.None }
+    let req3: http.ClientRequest = match r3 {
+        Option.Some(r) => r,
+        Option.None => http.ClientRequest.get(url.clone()),
+    }
+    let req: http.ClientRequest = match etag.clone() {
+        Option.Some(et) => {
+            let r4: Option<http.ClientRequest> = try { Option.Some(req3.with_header("If-None-Match", et.clone())?) } catch { _ => Option.None }
+            match r4 {
+                Option.Some(r) => r,
+                Option.None => http.ClientRequest.get(url.clone()),
+            }
+        }
+        Option.None => req3,
+    }
+    req.timeout = http.ClientTimeout { connect_ms: 5000u64, headers_ms: total_ms, total_ms: total_ms, idle_ms: 5000u64 }
+    let out: Result<RawResp, str> = try {
+        let resp: http.ClientResponse = http.Client.execute(req)?
+        let raw: RawResp = RawResp {
+            status: resp.status,
+            etag: resp.header("ETag"),
+            retry_after: resp.header("Retry-After"),
+            body: resp.body.clone(),
+        }
+        Result.Ok(raw)
+    } catch {
+        err => Result.Err(http.ClientError.describe(err)),
+    }
+    out
+}
+
+fn string_value(text: str) -> std.json.Value {
+    let quoted: str = "\"${json_escape_local(text.clone())}\""
+    match parse_json_text(quoted.clone()) {
+        Option.Some(v) => v,
+        Option.None => std.json.Value.from_i64(0),
+    }
+}
+
+fn json_hit_from_entry(e: CacheEntry, stale: bool, fetched_at: i64) -> JsonHit {
+    JsonHit { value: e.body.clone(), text: e.text.clone(), stale: stale, fetched_at: fetched_at }
+}
+
+fn http_error_msg(url: str, raw: RawResp) -> str {
+    let msg: str = "HTTP ${raw.status} from ${url}".clone()
+    match raw.retry_after.clone() {
+        Option.Some(ra) => { msg = "${msg} (Retry-After: ${ra})" }
+        Option.None => {}
+    }
+    if raw.status == 429u16 {
+        msg = "${msg} — rate-limited"
+    }
+    msg
+}
+
+fn json_from_raw(url: str, raw: RawResp, entry: Option<CacheEntry>, now: i64, cfg: Config) -> Result<JsonHit, str> needs { std.sys.Fs } {
+    if raw.status == 304u16 {
+        match entry.clone() {
+            Option.Some(e) => {
+                cache_write(url.clone(), e.body.clone(), e.text.clone(), e.etag.clone(), now, cfg.clone())
+                return Result.Ok(json_hit_from_entry(e.clone(), false, now))
+            }
+            Option.None => { return Result.Err("HTTP 304 from ${url}".clone()) }
+        }
+    }
+    if raw.status >= 400u16 {
+        match entry.clone() {
+            Option.Some(e) => { return Result.Ok(json_hit_from_entry(e.clone(), true, e.fetched_at)) }
+            Option.None => { return Result.Err(http_error_msg(url.clone(), raw.clone())) }
+        }
+    }
+    let text: str = try { std.text.from_utf8_slice(raw.body.clone())? } catch { _ => "" }
+    let value: std.json.Value = match parse_json_text(text.clone()) {
+        Option.Some(v) => v,
+        Option.None => string_value(text.clone()),
+    }
+    cache_write(url.clone(), Option.Some(value.clone()), text.clone(), raw.etag.clone(), now, cfg.clone())
+    Result.Ok(JsonHit { value: Option.Some(value.clone()), text: text.clone(), stale: false, fetched_at: now })
+}
+
+pub fn get_json_hit(url: str, ttl: i64, cfg: Config) -> Result<JsonHit, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let now: i64 = now_epoch()
+    let entry: Option<CacheEntry> = cache_read(url.clone(), cfg.clone())
+    match entry.clone() {
+        Option.Some(e) => {
+            if now - e.fetched_at <= ttl {
+                return Result.Ok(json_hit_from_entry(e.clone(), false, e.fetched_at))
+            }
+        }
+        Option.None => {}
+    }
+    if cfg.offline {
+        return Result.Ok(match entry.clone() {
+            Option.Some(e) => json_hit_from_entry(e.clone(), true, e.fetched_at),
+            Option.None => JsonHit { value: Option.None, text: "", stale: true, fetched_at: 0i64 },
+        })
+    }
+    let etag0: Option<str> = match entry.clone() {
+        Option.Some(e) => e.etag.clone(),
+        Option.None => Option.None,
+    }
+    match http_raw(url.clone(), cfg, etag0, "application/json", 12000u64) {
+        Result.Ok(raw) => json_from_raw(url.clone(), raw.clone(), entry.clone(), now, cfg.clone()),
+        Result.Err(e) => {
+            match entry.clone() {
+                Option.Some(ent) => Result.Ok(json_hit_from_entry(ent.clone(), true, ent.fetched_at)),
+                Option.None => {
+                    if is_transient_err(e.clone()) {
+                        match http_raw(url.clone(), cfg, Option.None, "application/json", 12000u64) {
+                            Result.Ok(raw2) => json_from_raw(url.clone(), raw2.clone(), Option.None, now, cfg.clone()),
+                            Result.Err(e2) => Result.Err(e2),
+                        }
+                    } else {
+                        Result.Err(e)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// TTL-cached JSON fetch in the previous get_json shape; the
+// `mut stale_out` out-param reports a stale-cache serve (any age) so source
+// adapters can flag the observation like Python's HttpResult.stale.
+pub fn get_json(url: str, ttl: i64, cfg: Config, mut stale_out: bool) -> Result<Option<std.json.Value>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    match get_json_hit(url.clone(), ttl, cfg) {
+        Result.Err(e) => Result.Err(e),
+        Result.Ok(hit) => {
+            stale_out = hit.stale
+            Result.Ok(hit.value.clone())
+        }
+    }
+}
+
+fn bytes_meta_parse(meta_text: str, url: str) -> (i64, Option<str>) {
+    let v: std.json.Value = match parse_json_text(meta_text) {
+        Option.Some(x) => x,
+        Option.None => { return (0i64, Option.None) }
+    }
+    match js(v.clone(), "url") {
+        Option.Some(u) => {
+            if u != url { return (0i64, Option.None) }
+        }
+        Option.None => { return (0i64, Option.None) }
+    }
+    let fetched: i64 = match jf(v.clone(), "fetched_at") {
+        Option.Some(f) => f.to_i64(),
+        Option.None => 0i64,
+    }
+    (fetched, js(v.clone(), "grid"))
+}
+
+fn bytes_meta_fetched(meta_text: str, url: str) -> Option<i64> {
+    let (fetched, _grid): (i64, Option<str>) = bytes_meta_parse(meta_text.clone(), url.clone())
+    if fetched == 0i64 { Option.None } else { Option.Some(fetched) }
+}
+
+pub fn get_bytes_cached(url: str, ttl: i64, cfg: Config, accept: str) -> Option<Vec<u8>> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let now: i64 = now_epoch()
+    let dir: str = match cache_dir_of(cfg.clone()) {
+        Option.Some(d) => d,
+        Option.None => { return Option.None }
+    }
+    let sha: str = sha256_hex(url.clone())
+    let bin_path: str = "${dir}/${sha}.bin"
+    let meta_path: str = "${dir}/${sha}.meta.json"
+    let meta_fetched: Option<i64> = try {
+        let mtext: str = std.sys.Fs.read_text(meta_path.clone())?
+        bytes_meta_fetched(mtext.clone(), url.clone())
+    } catch { _ => Option.None }
+    let cached_bytes: Option<Vec<u8>> = match meta_fetched {
+        Option.Some(_) => try { Option.Some(std.sys.Fs.read(bin_path.clone())?) } catch { _ => Option.None },
+        Option.None => Option.None,
+    }
+    match meta_fetched {
+        Option.Some(fetched) => {
+            if now - fetched <= ttl {
+                match cached_bytes.clone() {
+                    Option.Some(b) => { return Option.Some(b.clone()) }
+                    Option.None => {}
+                }
+            }
+        }
+        Option.None => {}
+    }
+    if cfg.offline {
+        return cached_bytes
+    }
+    match http_raw(url.clone(), cfg, Option.None, accept.clone(), 12000u64) {
+        Result.Ok(raw) => {
+            if raw.status >= 400u16 {
+                return cached_bytes
+            }
+            let made: bool = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+            if made && !cache_secret_url(url.clone()) {
+                let _w: bool = try { std.sys.Fs.write_atomic(bin_path.clone(), raw.body.clone())?; true } catch { _ => false }
+                let mtext: str = "{\"url\":\"${json_escape_local(url.clone())}\",\"fetched_at\":${fmt_f64_local(now.to_f64())}}"
+                let _w2: bool = try { std.sys.Fs.write_atomic(meta_path.clone(), std.bytes.of_str(mtext.clone()))?; true } catch { _ => false }
+            }
+            Option.Some(raw.body.clone())
+        }
+        Result.Err(_) => cached_bytes,
+    }
+}
+
+pub fn cache_bytes_read(url: str, cfg: Config) -> (Option<Vec<u8>>, i64, Option<str>) needs { std.sys.Fs } {
+    let dir: str = match cache_dir_of(cfg.clone()) {
+        Option.Some(d) => d,
+        Option.None => { return (Option.None, 0i64, Option.None) }
+    }
+    let sha: str = sha256_hex(url.clone())
+    let bin_path: str = "${dir}/${sha}.bin"
+    let meta_path: str = "${dir}/${sha}.meta.json"
+    let (fetched, grid): (i64, Option<str>) = try {
+        let mtext: str = std.sys.Fs.read_text(meta_path.clone())?
+        bytes_meta_parse(mtext.clone(), url.clone())
+    } catch { _ => (0i64, Option.None) }
+    if fetched == 0i64 { return (Option.None, 0i64, Option.None) }
+    let bytes: Option<Vec<u8>> = try { Option.Some(std.sys.Fs.read(bin_path.clone())?) } catch { _ => Option.None }
+    match bytes.clone() {
+        Option.Some(_) => (bytes.clone(), fetched, grid.clone()),
+        Option.None => (Option.None, fetched, Option.None),
+    }
+}
+
+pub fn cache_bytes_write(url: str, bytes: Vec<u8>, cfg: Config, now: i64, grid: Option<str>) -> () needs { std.sys.Fs } {
+    if cache_secret_url(url.clone()) { return () }
+    let dir: str = match cache_dir_of(cfg.clone()) {
+        Option.Some(d) => d,
+        Option.None => { return () }
+    }
+    let made: bool = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+    if !made { return () }
+    let sha: str = sha256_hex(url.clone())
+    let _w: bool = try { std.sys.Fs.write_atomic("${dir}/${sha}.bin".clone(), bytes.clone())?; true } catch { _ => false }
+    let grid_part: str = match grid.clone() {
+        Option.Some(g) => ",\"grid\":\"${json_escape_local(g.clone())}\"".clone(),
+        Option.None => "",
+    }
+    let mtext: str = "{\"url\":\"${json_escape_local(url.clone())}\",\"fetched_at\":${fmt_f64_local(now.to_f64())}${grid_part}}"
+    let _w2: bool = try { std.sys.Fs.write_atomic("${dir}/${sha}.meta.json".clone(), std.bytes.of_str(mtext.clone()))?; true } catch { _ => false }
+}
+
+pub fn fetch_bytes_batch(urls: Vec<str>, cfg: Config, accept: str, total_ms: u64) -> Vec<Option<Vec<u8>>> needs { http.Client } {
+    let out: Vec<Option<Vec<u8>>> = []
+    if urls.is_empty() { return out }
+    let ua: str = user_agent(cfg.clone())
+    let reqs: Vec<http.ClientRequest> = []
+    for u in urls.clone() {
+        let built: Option<http.ClientRequest> = try {
+            let r1: http.ClientRequest = http.ClientRequest.get(u.clone()).with_header("User-Agent", ua.clone())?
+            let r2: http.ClientRequest = r1.with_header("Accept", accept.clone())?
+            let r3: http.ClientRequest = r2.with_header("Accept-Encoding", "identity")?
+            Option.Some(r3)
+        } catch { _ => Option.None }
+        match built {
+            Option.Some(rq0) => {
+                let rq: http.ClientRequest = rq0.clone()
+                rq.timeout = http.ClientTimeout { connect_ms: 5000u64, headers_ms: total_ms, total_ms: total_ms, idle_ms: 5000u64 }
+                reqs.push(rq)
+            }
+            Option.None => {}
+        }
+    }
+    let results: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs, 12u64)
+    for r in results.clone() {
+        match r {
+            Result.Ok(resp) => {
+                if resp.status >= 400u16 {
+                    out.push(Option.None)
+                } else {
+                    out.push(Option.Some(resp.body.clone()))
+                }
+            }
+            Result.Err(_) => { out.push(Option.None) }
+        }
+    }
+    out
+}
+
+test "sha256 hex known vector" {
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex("KTUL").len() == 64u64
+}
+
+test "cache entry roundtrip" {
+    let body: std.json.Value = std.json.Value.parse("{\"x\":[1,2.5,\"s\"]}")?
+    let text: str = cache_entry_serialize("https://example.com/a?b=1", 1797989000i64, Option.Some("e\"tag"), Option.Some(body.clone()), "raw text")
+    let back: CacheEntry = match cache_entry_parse(text.clone()) {
+        Option.Some(e) => e,
+        Option.None => { assert false; CacheEntry {} }
+    }
+    assert back.url == "https://example.com/a?b=1"
+    assert back.fetched_at == 1797989000i64
+    assert back.etag == .Some("e\"tag")
+    assert back.text == "raw text"
+    match back.body.clone() {
+        Option.Some(bv) => { assert bv.encode() == "{\"x\":[1,2.5,\"s\"]}" }
+        Option.None => { assert false }
+    }
+}
+
+test "cache entry parse python shape" {
+    let text: str = "{\"url\": \"https://api.weather.gov/points/1,2\", \"fetched_at\": 1797989000.5, \"etag\": \"\\\"abc\\\"\", \"body\": {\"ok\": true}, \"text\": \"{...}\"}"
+    let back: CacheEntry = match cache_entry_parse(text) {
+        Option.Some(e) => e,
+        Option.None => { assert false; CacheEntry {} }
+    }
+    assert back.fetched_at == 1797989000i64
+    assert back.etag == .Some("\"abc\"")
+    assert cache_entry_parse("not json") is Option.None
+}
+
+test "secret urls bypass cache" {
+    assert cache_secret_url("https://x/?API_KEY=sekrit")
+    assert cache_secret_url("https://x/?client_secret=s")
+    assert !cache_secret_url("https://api.weather.gov/points/1,2")
+}

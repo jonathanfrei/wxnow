@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "wxnow.obs",
+  "name": "wxnow observing console",
+  "version": "0.4.0",
+  "author": "Jonathan Frei",
+  "description": "Station-honest now-console pill: primary temp + station + age, no forecast. Detail popup lists every source side by side with conflicts and alerts.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "wxnow",
+    "description": "Observation pill (METAR/NWS first, model labeled) with source-matrix popup. Zero forecast.",
+    "category": "Info",
+    "allowMultiple": false
+  }
+}
