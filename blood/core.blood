@@ -1,0 +1,1614 @@
+namespace wxnow.core
+
+// Models, units, derived meteorology, formatting, WMO codes.
+// Mirrors src/wxnow/{models,units,derived,format,wmo}.py — canonical SI in
+// memory (°C, m/s, hPa, m, mm, %), converted only at display. Times are
+// i64 epoch seconds (UTC) instead of Python datetimes.
+
+pub const VERSION: str = "0.4.0"
+pub const TAGLINE: str = "A terminal instrument panel for the atmosphere as it is — multiple sources, station-honest, zero forecast."
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Units { Metric, Imperial, Aviation }
+
+pub fn Units.parse(s: str) -> Option<Units> {
+    match s {
+        "metric" => Option.Some(Units.Metric),
+        "imperial" => Option.Some(Units.Imperial),
+        "aviation" => Option.Some(Units.Aviation),
+        _ => Option.None,
+    }
+}
+
+pub fn Units.name(u: Units) -> str {
+    match u {
+        Units.Metric => "metric",
+        Units.Imperial => "imperial",
+        Units.Aviation => "aviation",
+    }
+}
+
+@derive(Copy)
+pub struct OmarchyPal {
+    pub light: bool = false,
+    pub fg: u32 = 0xCDD6F4,
+    pub bg: u32 = 0x1E1E2E,
+    pub accent: u32 = 0x89B4FA,
+    pub muted: u32 = 0x6C7086,
+    pub urgent: u32 = 0xF38BA8,
+    pub green: u32 = 0xA6E3A1,
+    pub yellow: u32 = 0xF9E2AF,
+    pub cyan: u32 = 0x94E2D5,
+}
+
+fn pal_gray(c: u32) -> u32 {
+    let r: f64 = ((c / 65536u32) % 256u32).to_f64()
+    let g: f64 = ((c / 256u32) % 256u32).to_f64()
+    let b: f64 = (c % 256u32).to_f64()
+    let y: u64 = (0.299 * r + 0.587 * g + 0.114 * b).to_u64()
+    let y32: u32 = y.to_u32()
+    y32 * 65536u32 + y32 * 256u32 + y32
+}
+
+pub fn omarchy_apply_mode(pal_in: OmarchyPal, mode: str) -> OmarchyPal {
+    let pal: OmarchyPal = pal_in.clone()
+    match mode.clone() {
+        "day" => OmarchyPal {
+            light: true,
+            fg: 0x1F242E, bg: 0xF2F0E9, accent: 0x1A5FB8, muted: 0x6E788A,
+            urgent: 0xB02E2E, green: 0x1E7E34, yellow: 0x8A6D00, cyan: 0x0E6E7A,
+        },
+        "mono" | "mono printer" => OmarchyPal {
+            light: pal.light,
+            fg: pal_gray(pal.fg), bg: pal_gray(pal.bg), accent: pal_gray(pal.accent),
+            muted: pal_gray(pal.muted), urgent: pal_gray(pal.urgent), green: pal_gray(pal.green),
+            yellow: pal_gray(pal.yellow), cyan: pal_gray(pal.cyan),
+        },
+        "high-contrast" | "high" => OmarchyPal {
+            light: pal.light,
+            fg: 0xFFFFFF, bg: 0x000000, accent: 0xFFDD00, muted: 0xC8C8C8,
+            urgent: 0xFF5A5A, green: 0x00FF9D, yellow: pal.yellow, cyan: pal.cyan,
+        },
+        "colorblind" | "deuteranopia" => OmarchyPal {
+            light: pal.light,
+            fg: pal.fg, bg: pal.bg, accent: 0x56B4E9, muted: pal.muted,
+            urgent: 0xD55E00, green: 0x009E73, yellow: 0xF0E442, cyan: pal.cyan,
+        },
+        _ => pal.clone(),
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 {
+        Option.Some((b - 48u8).to_u64())
+    } else if b >= 97u8 && b <= 102u8 {
+        Option.Some((b - 87u8).to_u64())
+    } else if b >= 65u8 && b <= 70u8 {
+        Option.Some((b - 55u8).to_u64())
+    } else {
+        Option.None
+    }
+}
+
+pub fn omarchy_parse_hex(v: str) -> Option<u32> {
+    let t: str = v.trim().clone()
+    let s: str = t
+    if s.starts_with("\"") || s.starts_with("'") {
+        s = slice_str_local(s.clone(), 1u64, s.len() - 1u64)
+    }
+    if !s.starts_with("#") || s.len() != 7u64 { return Option.None }
+    let r: u64 = match (hex_nibble(s.byte(1u64)), hex_nibble(s.byte(2u64))) {
+        (Option.Some(a), Option.Some(b)) => a * 16u64 + b,
+        _ => { return Option.None }
+    }
+    let g: u64 = match (hex_nibble(s.byte(3u64)), hex_nibble(s.byte(4u64))) {
+        (Option.Some(a), Option.Some(b)) => a * 16u64 + b,
+        _ => { return Option.None }
+    }
+    let bl: u64 = match (hex_nibble(s.byte(5u64)), hex_nibble(s.byte(6u64))) {
+        (Option.Some(a), Option.Some(b)) => a * 16u64 + b,
+        _ => { return Option.None }
+    }
+    Option.Some((r * 65536u64 + g * 256u64 + bl).to_u32())
+}
+
+fn slice_str_local(s: str, a: u64, b: u64) -> str {
+    if a >= s.len() || b > s.len() || a > b { return "" }
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+pub fn omarchy_toml_color(text: str, key: str) -> Option<u32> {
+    for line in text.lines() {
+        let t: str = line.trim().clone()
+        if t.starts_with("#") { continue }
+        let eq: u64 = match find_eq(t.clone()) {
+            Option.Some(e) => e,
+            Option.None => { continue }
+        }
+        let k: str = slice_str_local(t.clone(), 0u64, eq).trim().clone()
+        if k != key { continue }
+        let raw: str = slice_str_local(t.clone(), eq + 1u64, t.len()).trim().clone()
+        if raw.is_empty() { continue }
+        let first: u8 = raw.byte(0u64)
+        let v: str = if first == 34u8 || first == 39u8 {
+            let q: str = if first == 34u8 { "\"" } else { "'" }
+            let parts: Vec<str> = []
+            for p in raw.split(q.clone()) {
+                parts.push(p.clone())
+            }
+            if parts.len() >= 2u64 { parts[1u64].clone() } else { raw.clone() }
+        } else {
+            raw.clone()
+        }
+        match omarchy_parse_hex(v.clone()) {
+            Option.Some(c) => { return Option.Some(c) }
+            Option.None => {}
+        }
+    }
+    Option.None
+}
+
+fn find_eq(s: str) -> Option<u64> {
+    let r: Option<u64> = try { Option.Some(s.find("=")?) } catch { _ => Option.None }
+    r
+}
+
+fn omarchy_toml_string(text: str, key: str) -> Option<str> {
+    for line in text.lines() {
+        let t: str = line.trim().clone()
+        if t.starts_with("#") { continue }
+        let eq: u64 = match find_eq(t.clone()) {
+            Option.Some(e) => e,
+            Option.None => { continue }
+        }
+        let k: str = slice_str_local(t.clone(), 0u64, eq).trim().clone()
+        if k != key { continue }
+        let raw: str = slice_str_local(t.clone(), eq + 1u64, t.len()).trim().clone()
+        if raw.is_empty() { continue }
+        let first: u8 = raw.byte(0u64)
+        if first == 34u8 || first == 39u8 {
+            let q: str = if first == 34u8 { "\"" } else { "'" }
+            let parts: Vec<str> = []
+            for p in raw.split(q.clone()) {
+                parts.push(p.clone())
+            }
+            if parts.len() >= 2u64 { return Option.Some(parts[1u64].clone()) }
+        }
+        return Option.Some(raw.clone())
+    }
+    Option.None
+}
+
+pub fn load_omarchy_pal(mode: str) -> OmarchyPal needs { std.sys.Fs, std.sys.Env } {
+    let pal: OmarchyPal = OmarchyPal {}
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        return omarchy_apply_mode(pal.clone(), mode.clone())
+    }
+    let path: str = "${home}/.local/state/omarchy/current/theme/colors.toml"
+    let text: str = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+    if text.is_empty() {
+        return omarchy_apply_mode(pal.clone(), mode.clone())
+    }
+    match omarchy_toml_string(text.clone(), "mode") {
+        Option.Some(m) => {
+            if m == "light" { pal.light = true }
+        }
+        Option.None => {}
+    }
+    match omarchy_toml_color(text.clone(), "foreground") {
+        Option.Some(c) => { pal.fg = c }
+        Option.None => {}
+    }
+    match omarchy_toml_color(text.clone(), "background") {
+        Option.Some(c) => { pal.bg = c }
+        Option.None => {}
+    }
+    match omarchy_toml_color(text.clone(), "accent") {
+        Option.Some(c) => { pal.accent = c }
+        Option.None => {}
+    }
+    match omarchy_toml_color(text.clone(), "muted") {
+        Option.Some(c) => { pal.muted = c }
+        Option.None => {
+            match omarchy_toml_color(text.clone(), "color8") {
+                Option.Some(c) => { pal.muted = c }
+                Option.None => {}
+            }
+        }
+    }
+    match omarchy_toml_color(text.clone(), "red") {
+        Option.Some(c) => { pal.urgent = c }
+        Option.None => {}
+    }
+    match omarchy_toml_color(text.clone(), "green") {
+        Option.Some(c) => { pal.green = c }
+        Option.None => {}
+    }
+    match omarchy_toml_color(text.clone(), "yellow") {
+        Option.Some(c) => { pal.yellow = c }
+        Option.None => {}
+    }
+    match omarchy_toml_color(text.clone(), "cyan") {
+        Option.Some(c) => { pal.cyan = c }
+        Option.None => {}
+    }
+    omarchy_apply_mode(pal.clone(), mode.clone())
+}
+
+pub fn Units.next_units(u: Units) -> Units {
+    match u {
+        Units.Metric => Units.Imperial,
+        Units.Imperial => Units.Aviation,
+        Units.Aviation => Units.Metric,
+    }
+}
+
+pub const C_TO_F: f64 = 1.8
+pub const F_OFFSET: f64 = 32.0
+pub const INHG_PER_HPA: f64 = 0.0295299830714
+pub const HPA_PER_INHG: f64 = 33.8638866667
+pub const KT_PER_MPS: f64 = 1.94384449244
+pub const MPH_PER_MPS: f64 = 2.23693629205
+pub const KMH_PER_MPS: f64 = 3.6
+pub const FT_PER_M: f64 = 3.280839895
+pub const MI_PER_M: f64 = 0.000621371192237334
+pub const IN_PER_MM: f64 = 0.03937007874015748
+
+pub fn c_to_f(c: f64) -> f64 { c * C_TO_F + F_OFFSET }
+pub fn f_to_c(f: f64) -> f64 { (f - F_OFFSET) / C_TO_F }
+
+pub fn conv_temp(c: Option<f64>, u: Units) -> (Option<f64>, str) {
+    match c {
+        Option.None => (Option.None, if u is Units.Metric { "°C" } else { "°F" }),
+        Option.Some(v) => {
+            if u is Units.Metric { (Option.Some(v), "°C") } else { (Option.Some(c_to_f(v)), "°F") }
+        }
+    }
+}
+
+pub fn wind_unit(u: Units) -> str {
+    match u {
+        Units.Metric => "km/h",
+        Units.Aviation => "kt",
+        Units.Imperial => "mph",
+    }
+}
+
+pub fn conv_wind(mps: Option<f64>, u: Units) -> (Option<f64>, str) {
+    match mps {
+        Option.None => (Option.None, wind_unit(u)),
+        Option.Some(v) => {
+            match u {
+                Units.Metric => (Option.Some(v * KMH_PER_MPS), "km/h"),
+                Units.Aviation => (Option.Some(v * KT_PER_MPS), "kt"),
+                Units.Imperial => (Option.Some(v * MPH_PER_MPS), "mph"),
+            }
+        }
+    }
+}
+
+pub fn conv_pressure_slp(hpa: Option<f64>, u: Units) -> (Option<f64>, str) {
+    match hpa {
+        Option.None => (Option.None, if u is Units.Metric { "hPa" } else { "in" }),
+        Option.Some(v) => {
+            if u is Units.Metric { (Option.Some(v), "hPa") } else { (Option.Some(v * INHG_PER_HPA), "in") }
+        }
+    }
+}
+
+pub fn conv_altimeter(inhg: Option<f64>, u: Units) -> (Option<f64>, str) {
+    match inhg {
+        Option.None => (Option.None, "inHg"),
+        Option.Some(v) => {
+            if u is Units.Metric { (Option.Some(v * HPA_PER_INHG), "hPa") } else { (Option.Some(v), "inHg") }
+        }
+    }
+}
+
+pub fn conv_vis(meters: Option<f64>, u: Units) -> (Option<f64>, str) {
+    let fallback: str = match u {
+        Units.Metric => "km",
+        Units.Imperial => "mi",
+        Units.Aviation => "sm",
+    }
+    match meters {
+        Option.None => (Option.None, fallback),
+        Option.Some(v) => {
+            match u {
+                Units.Metric => (Option.Some(v / 1000.0), "km"),
+                Units.Aviation => (Option.Some(v * MI_PER_M), "sm"),
+                Units.Imperial => (Option.Some(v * MI_PER_M), "mi"),
+            }
+        }
+    }
+}
+
+pub fn conv_elev(meters: Option<f64>, u: Units) -> (Option<f64>, str) {
+    match meters {
+        Option.None => (Option.None, if u is Units.Metric { "m" } else { "ft" }),
+        Option.Some(v) => {
+            if u is Units.Metric { (Option.Some(v), "m") } else { (Option.Some(v * FT_PER_M), "ft") }
+        }
+    }
+}
+
+pub fn conv_precip(mm: Option<f64>, u: Units) -> (Option<f64>, str) {
+    match mm {
+        Option.None => (Option.None, if u is Units.Metric { "mm" } else { "in" }),
+        Option.Some(v) => {
+            if u is Units.Metric { (Option.Some(v), "mm") } else { (Option.Some(v * IN_PER_MM), "in") }
+        }
+    }
+}
+
+pub fn conv_dist(km: Option<f64>, u: Units) -> (Option<f64>, str) {
+    match km {
+        Option.None => (Option.None, if u is Units.Metric { "km" } else { "mi" }),
+        Option.Some(v) => {
+            if u is Units.Metric { (Option.Some(v), "km") } else { (Option.Some(v * 1000.0 * MI_PER_M), "mi") }
+        }
+    }
+}
+
+pub fn conv_height_ft(ft: Option<f64>, u: Units) -> (Option<f64>, str) {
+    match ft {
+        Option.None => (Option.None, if u is Units.Metric { "m" } else { "ft" }),
+        Option.Some(v) => {
+            if u is Units.Metric { (Option.Some(v / FT_PER_M), "m") } else { (Option.Some(v), "ft") }
+        }
+    }
+}
+
+// ---- Models ----
+
+pub struct CloudLayer {
+    pub cover: str = "",
+    pub base_ft: Option<f64> = Option.None,
+}
+
+pub fn oktas(cover: str) -> i64 {
+    let c: str = std.text.upper(cover)
+    match c {
+        "CLR" | "SKC" | "NCD" | "NSC" | "CAVOK" => 0,
+        "FEW" => 2,
+        "SCT" => 4,
+        "BKN" => 6,
+        "OVC" | "VV" => 8,
+        _ => 4,
+    }
+}
+
+pub struct Station {
+    pub id: str = "",
+    pub name: str = "",
+    pub lat: f64 = 0.0,
+    pub lon: f64 = 0.0,
+    pub elevation_m: Option<f64> = Option.None,
+    pub kind: str = "asos",
+    pub official: bool = false,
+    pub auto: bool = false,
+    pub provider: Option<str> = Option.None,
+}
+
+pub struct Pin {
+    pub query: str = "",
+    pub name: str = "",
+    pub lat: f64 = 0.0,
+    pub lon: f64 = 0.0,
+    pub elevation_m: Option<f64> = Option.None,
+    pub timezone: Option<str> = Option.None,
+    pub tz_abbrev: Option<str> = Option.None,
+    pub resolver: str = "unknown",
+    pub guessed: bool = false,
+    pub region_name: Option<str> = Option.None,
+    pub radar_station: Option<str> = Option.None,
+    pub locked_station: Option<str> = Option.None,
+    // Internal only (never in the JSON pin contract): pin UTC offset in
+    // seconds, for the card clock. Filled by an Open-Meteo timezone=auto
+    // probe; None falls back to the system zone offset.
+    pub utc_offset_secs: Option<i64> = Option.None,
+}
+
+pub struct Alert {
+    pub id: str = "",
+    pub event: str = "",
+    pub headline: str = "",
+    pub severity: str = "",
+    pub urgency: str = "",
+    pub description: str = "",
+    pub instruction: Option<str> = Option.None,
+    pub onset: Option<i64> = Option.None,
+    pub ends: Option<i64> = Option.None,
+    pub source: str = "nws",
+    pub color: str = "amber",
+    pub contains_pin: Option<bool> = Option.None,
+}
+
+@derive(Copy)
+pub struct SeriesPoint {
+    pub at: i64 = 0,
+    pub value: f64 = 0.0,
+}
+
+pub struct Observation {
+    pub source_id: str = "",
+    pub source_label: str = "",
+    pub kind: str = "",
+    pub kind_label: str = "",
+    pub fetched_at: i64 = 0,
+    pub observed_at: Option<i64> = Option.None,
+    pub station: Option<Station> = Option.None,
+    pub temperature_c: Option<f64> = Option.None,
+    pub apparent_c: Option<f64> = Option.None,
+    pub apparent_formula: Option<str> = Option.None,
+    pub dewpoint_c: Option<f64> = Option.None,
+    pub wetbulb_c: Option<f64> = Option.None,
+    pub humidity_pct: Option<f64> = Option.None,
+    pub wind_mps: Option<f64> = Option.None,
+    pub wind_gust_mps: Option<f64> = Option.None,
+    pub wind_dir_deg: Option<f64> = Option.None,
+    pub wind_variable: Option<(i64, i64)> = Option.None,
+    pub visibility_m: Option<f64> = Option.None,
+    pub ceiling_ft: Option<f64> = Option.None,
+    pub slp_hpa: Option<f64> = Option.None,
+    pub station_pressure_hpa: Option<f64> = Option.None,
+    pub altimeter_inhg: Option<f64> = Option.None,
+    pub pressure_tendency: Option<str> = Option.None,
+    pub pressure_change_hpa: Option<f64> = Option.None,
+    pub wx_code: Option<str> = Option.None,
+    pub wx_text: Option<str> = Option.None,
+    pub condition: Option<str> = Option.None,
+    pub clouds: Vec<CloudLayer> = [],
+    pub cloud_cover_pct: Option<f64> = Option.None,
+    pub precip_mm: Option<f64> = Option.None,
+    pub precip_rate_mmh: Option<f64> = Option.None,
+    pub precip_1h_mm: Option<f64> = Option.None,
+    pub precip_3h_mm: Option<f64> = Option.None,
+    pub today_min_c: Option<f64> = Option.None,
+    pub today_max_c: Option<f64> = Option.None,
+    pub uv_index: Option<f64> = Option.None,
+    pub aqi_us: Option<f64> = Option.None,
+    pub aqi_category: Option<str> = Option.None,
+    pub pm25: Option<f64> = Option.None,
+    pub pm10: Option<f64> = Option.None,
+    pub o3: Option<f64> = Option.None,
+    pub no2: Option<f64> = Option.None,
+    pub co: Option<f64> = Option.None,
+    pub so2: Option<f64> = Option.None,
+    pub solar_wm2: Option<f64> = Option.None,
+    pub wave_height_m: Option<f64> = Option.None,
+    pub water_temp_c: Option<f64> = Option.None,
+    pub precip_onset_at: Option<i64> = Option.None,
+    pub precip_onset_kind: Option<str> = Option.None,
+    pub raw_metar: Option<str> = Option.None,
+    pub raw_payload: Option<std.json.Value> = Option.None,
+    pub quality_flags: Vec<str> = [],
+    pub temp_history: Vec<SeriesPoint> = [],
+    pub pressure_history: Vec<SeriesPoint> = [],
+    pub distance_km: Option<f64> = Option.None,
+    pub elev_delta_m: Option<f64> = Option.None,
+    pub bearing: Option<str> = Option.None,
+    pub stale: bool = false,
+    pub error: Option<str> = Option.None,
+}
+
+pub fn Observation.is_obs(o: Observation) -> bool { o.kind == "observation" }
+
+pub struct RadarFrame {
+    pub at: i64 = 0,
+    pub age_secs: Option<f64> = Option.None,
+    pub grid: Option<str> = Option.None,
+}
+
+pub struct RadarSnap {
+    pub source: str = "",
+    pub station: Option<str> = Option.None,
+    pub frame_at: Option<i64> = Option.None,
+    pub age_secs: Option<f64> = Option.None,
+    pub note: str = "current frame only — not a loop",
+    pub stale: bool = false,
+    pub grid: Option<str> = Option.None,
+    // Historical frames for the radar-loop screen (in-memory only; the
+    // JSON contract carries just the latest frame, like Python/Rust).
+    pub frames: Vec<RadarFrame> = [],
+}
+
+pub struct TideSnap {
+    pub station_id: str = "",
+    pub station_name: str = "",
+    pub distance_km: f64 = 0.0,
+    pub water_level_m: Option<f64> = Option.None,
+    pub water_temp_c: Option<f64> = Option.None,
+    pub next_event: Option<str> = Option.None,
+    pub next_at: Option<i64> = Option.None,
+    pub observed_at: Option<i64> = Option.None,
+}
+
+pub struct LightningSnap {
+    pub source: str = "xweather",
+    pub count_20km: i64 = 0,
+    pub count_40km: i64 = 0,
+    pub nearest_km: Option<f64> = Option.None,
+    pub nearest_bearing: Option<str> = Option.None,
+    pub last_at: Option<i64> = Option.None,
+    pub stale: bool = false,
+    pub note: str = "observed strikes in the last 5 minutes",
+}
+
+pub struct Spread {
+    pub field: str = "",
+    pub values: Vec<(str, f64)> = [],
+    pub spread_value: f64 = 0.0,
+    pub threshold: f64 = 0.0,
+    pub unit: str = "",
+    pub conflict: bool = false,
+}
+
+pub struct Snapshot {
+    pub pin: Pin = Pin {},
+    pub fetched_at: i64 = 0,
+    pub observations: Vec<Observation> = [],
+    pub primary_id: Option<str> = Option.None,
+    pub alerts: Vec<Alert> = [],
+    pub hazards: Vec<Alert> = [],
+    pub sun_alt_deg: Option<f64> = Option.None,
+    pub sun_az_deg: Option<f64> = Option.None,
+    pub warnings: Vec<str> = [],
+    pub sources_ok: u64 = 0,
+    pub sources_total: u64 = 0,
+    pub spreads: Vec<Spread> = [],
+    pub offline: bool = false,
+    pub fill_aqi: str = "open-meteo-aq",
+    pub fill_uv: str = "open-meteo-aq",
+    pub preset: str = "default",
+    pub radar: Option<RadarSnap> = Option.None,
+    pub tide: Option<TideSnap> = Option.None,
+    pub lightning: Option<LightningSnap> = Option.None,
+}
+
+pub fn Snapshot.by_id(s: Snapshot, source_id: str) -> Option<view Observation> from { s } {
+    let i: u64 = 0u64
+    while i < s.observations.len() {
+        match s.observations.get_view(i) {
+            Option.Some(o) => {
+                if o.source_id == source_id { return Option.Some(o) }
+            }
+            Option.None => {}
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn Snapshot.has_weather(s: Snapshot) -> bool {
+    for o in s.observations {
+        if o.temperature_c is Option.Some(_) { return true }
+    }
+    false
+}
+
+pub fn Snapshot.primary(s: Snapshot) -> Option<view Observation> from { s } {
+    match s.primary_id {
+        Option.Some(pid) => {
+            match s.by_id(pid) {
+                Option.Some(o) => { return Option.Some(o) }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    let k: u64 = 0u64
+    while k < s.observations.len() {
+        match s.observations.get_view(k) {
+            Option.Some(o) => {
+                if o.temperature_c is Option.Some(_) { return Option.Some(o) }
+            }
+            Option.None => {}
+        }
+        k += 1u64
+    }
+    match s.observations.get_view(0u64) {
+        Option.Some(v) => Option.Some(v),
+        Option.None => Option.None,
+    }
+}
+
+pub fn Snapshot.filled_obs(s: Snapshot, attr: str) -> Option<view Observation> from { s } {
+    let key: str = match attr {
+        "uv_index" => "uv",
+        "aqi_us" | "aqi_category" => "aqi",
+        other => other.clone(),
+    }
+    let want: str = if key == "aqi" { s.fill_aqi.clone() } else if key == "uv" { s.fill_uv.clone() } else { "" }
+    if !want.is_empty() {
+        let k: u64 = 0u64
+        while k < s.observations.len() {
+            match s.observations.get_view(k) {
+                Option.Some(o) => {
+                    if o.source_id == want && obs_has_field(o, attr) { return Option.Some(o) }
+                }
+                Option.None => {}
+            }
+            k += 1u64
+        }
+    }
+    let j: u64 = 0u64
+    while j < s.observations.len() {
+        match s.observations.get_view(j) {
+            Option.Some(o) => {
+                if obs_has_field(o, attr) { return Option.Some(o) }
+            }
+            Option.None => {}
+        }
+        j += 1u64
+    }
+    Option.None
+}
+
+pub fn obs_has_field(o: Observation, attr: str) -> bool {
+    match attr {
+        "uv_index" => o.uv_index is Option.Some(_),
+        "aqi_us" => o.aqi_us is Option.Some(_),
+        "aqi_category" => o.aqi_category is Option.Some(_),
+        _ => false,
+    }
+}
+
+// ---- Derived meteorology ----
+
+pub fn clamp_f(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn rh_from_temp_dew(temp_c: f64, dew_c: f64) -> f64 {
+    let a: f64 = 17.625
+    let b: f64 = 243.04
+    let num: f64 = std.f64.exp((a * dew_c) / (b + dew_c))
+    let den: f64 = std.f64.exp((a * temp_c) / (b + temp_c))
+    clamp_f(100.0 * num / den, 0.0, 100.0)
+}
+
+pub fn dewpoint_from_rh(temp_c: f64, rh_in: f64) -> f64 {
+    let a: f64 = 17.625
+    let b: f64 = 243.04
+    let rh: f64 = clamp_f(rh_in, 1.0, 100.0)
+    let gamma: f64 = std.f64.ln(rh / 100.0) + (a * temp_c) / (b + temp_c)
+    (b * gamma) / (a - gamma)
+}
+
+pub fn wetbulb_stull(temp_c: f64, rh_in: f64) -> f64 {
+    let rh: f64 = clamp_f(rh_in, 0.0, 100.0)
+    let t: f64 = temp_c
+    t * std.f64.atan(0.151977 * std.f64.sqrt(rh + 8.313659))
+        + std.f64.atan(t + rh)
+        - std.f64.atan(rh - 1.676331)
+        + 0.00391838 * std.f64.pow(rh, 1.5) * std.f64.atan(0.023101 * rh)
+        - 4.686035
+}
+
+pub fn heat_index_c(temp_c: f64, rh: f64) -> Option<f64> {
+    let t0: f64 = c_to_f(temp_c)
+    let t: f64 = if t0 < 80.0 {
+        let simple: f64 = 0.5 * (t0 + 61.0 + ((t0 - 68.0) * 1.2) + (rh * 0.094))
+        if simple < 80.0 { return Option.None }
+        simple
+    } else { t0 }
+    let mut_hi: f64 = -42.379
+        + 2.04901523 * t
+        + 10.14333127 * rh
+        - 0.22475541 * t * rh
+        - 0.00683783 * t * t
+        - 0.05481717 * rh * rh
+        + 0.00122874 * t * t * rh
+        + 0.00085282 * t * rh * rh
+        - 0.00000199 * t * t * rh * rh
+    let hi: f64 = if rh < 13.0 && t >= 80.0 && t <= 112.0 {
+        mut_hi - ((13.0 - rh) / 4.0) * std.f64.sqrt((17.0 - std.f64.abs(t - 95.0)) / 17.0)
+    } else if rh > 85.0 && t >= 80.0 && t <= 87.0 {
+        mut_hi + ((rh - 85.0) / 10.0) * ((87.0 - t) / 5.0)
+    } else { mut_hi }
+    Option.Some(f_to_c(hi))
+}
+
+pub fn wind_chill_c(temp_c: f64, wind_mps: f64) -> Option<f64> {
+    let t: f64 = c_to_f(temp_c)
+    let v: f64 = wind_mps * MPH_PER_MPS
+    if t > 50.0 || v < 3.0 { return Option.None }
+    let p: f64 = std.f64.pow(v, 0.16)
+    Option.Some(f_to_c(35.74 + 0.6215 * t - 35.75 * p + 0.4275 * t * p))
+}
+
+pub fn apparent(temp_c: Option<f64>, rh: Option<f64>, wind_mps: Option<f64>) -> (Option<f64>, Option<str>) {
+    match temp_c {
+        Option.None => (Option.None, Option.None),
+        Option.Some(tc) => {
+            let hi: Option<f64> = match rh {
+                Option.Some(r) => heat_index_c(tc, r),
+                Option.None => Option.None,
+            }
+            let wc: Option<f64> = match wind_mps {
+                Option.Some(w) => wind_chill_c(tc, w),
+                Option.None => Option.None,
+            }
+            match hi {
+                Option.Some(v) => (Option.Some(v), Option.Some("heat-index")),
+                Option.None => {
+                    match wc {
+                        Option.Some(v2) => (Option.Some(v2), Option.Some("wind-chill")),
+                        Option.None => (Option.Some(tc), Option.Some("dry-bulb")),
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn beaufort(mps: Option<f64>) -> (i64, str) {
+    match mps {
+        Option.None => (0, "—"),
+        Option.Some(v) => {
+            let bounds: [f64] = [0.2, 1.5, 3.3, 5.4, 7.9, 10.7, 13.8, 17.1, 20.7, 24.4, 28.4, 32.6]
+            let labels: [str] = ["calm", "light air", "light breeze", "gentle breeze", "moderate breeze", "fresh breeze", "strong breeze", "near gale", "gale", "strong gale", "storm", "violent storm", "hurricane"]
+            let i: u64 = 0
+            for b in bounds {
+                if v < b { return (i.to_i64(), labels[i].clone()) }
+                i += 1u64
+            }
+            (12, labels[12].clone())
+        }
+    }
+}
+
+pub fn compass16(deg: Option<f64>) -> str {
+    let names: [str] = ["N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"]
+    match deg {
+        Option.None => "VRB",
+        Option.Some(d) => {
+            let m: f64 = d - 360.0 * std.f64.floor(d / 360.0)
+            let idx: i64 = std.f64.floor(m / 22.5 + 0.5).to_i64() % 16
+            names[idx.to_u64()].clone()
+        }
+    }
+}
+
+pub fn compass8(deg: Option<f64>) -> str {
+    let names: [str] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+    match deg {
+        Option.None => "VRB",
+        Option.Some(d) => {
+            let m: f64 = d - 360.0 * std.f64.floor(d / 360.0)
+            let idx: i64 = std.f64.floor(m / 45.0 + 0.5).to_i64() % 8
+            names[idx.to_u64()].clone()
+        }
+    }
+}
+
+pub fn ceiling_from_clouds(clouds: Vec<CloudLayer>) -> Option<f64> {
+    let best: Option<f64> = Option.None
+    for c in clouds {
+        if (c.cover == "BKN" || c.cover == "OVC" || c.cover == "VV") {
+            match c.base_ft {
+                Option.Some(ft) => {
+                    match best {
+                        Option.None => { best = Option.Some(ft) }
+                        Option.Some(b) => { if ft < b { best = Option.Some(ft) } }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+    }
+    best
+}
+
+pub fn aqi_category(us_aqi: Option<f64>) -> Option<str> {
+    match us_aqi {
+        Option.None => Option.None,
+        Option.Some(v) => {
+            if v <= 50.0 { Option.Some("Good") }
+            else if v <= 100.0 { Option.Some("Moderate") }
+            else if v <= 150.0 { Option.Some("Unhealthy for sensitive") }
+            else if v <= 200.0 { Option.Some("Unhealthy") }
+            else if v <= 300.0 { Option.Some("Very unhealthy") }
+            else { Option.Some("Hazardous") }
+        }
+    }
+}
+
+pub fn uv_category(uvi: Option<f64>) -> Option<str> {
+    match uvi {
+        Option.None => Option.None,
+        Option.Some(v) => {
+            if v < 3.0 { Option.Some("low") }
+            else if v < 6.0 { Option.Some("moderate") }
+            else if v < 8.0 { Option.Some("high") }
+            else if v < 11.0 { Option.Some("very high") }
+            else { Option.Some("extreme") }
+        }
+    }
+}
+
+pub fn point_in_ring(lat: f64, lon: f64, ring: Vec<(f64, f64)>) -> bool {
+    let n: u64 = ring.len()
+    if n < 3u64 { return false }
+    let inside: bool = false
+    let j: u64 = n - 1u64
+    let i: u64 = 0u64
+    while i < n {
+        let (xi, yi): (f64, f64) = ring[i]
+        let (xj, yj): (f64, f64) = ring[j]
+        let denom: f64 = if yj - yi == 0.0 { 0.000000000001 } else { yj - yi }
+        let intersects: bool = ((yi > lat) != (yj > lat)) && (lon < (xj - xi) * (lat - yi) / denom + xi)
+        if intersects { inside = !inside }
+        j = i
+        i += 1u64
+    }
+    inside
+}
+
+pub fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let r: f64 = 6371.0
+    let p1: f64 = lat1 * std.f64.PI / 180.0
+    let p2: f64 = lat2 * std.f64.PI / 180.0
+    let dphi: f64 = (lat2 - lat1) * std.f64.PI / 180.0
+    let dlmb: f64 = (lon2 - lon1) * std.f64.PI / 180.0
+    let s1: f64 = std.f64.sin(dphi / 2.0)
+    let s2: f64 = std.f64.sin(dlmb / 2.0)
+    let a: f64 = s1 * s1 + std.f64.cos(p1) * std.f64.cos(p2) * s2 * s2
+    2.0 * r * std.f64.asin(clamp_f(std.f64.sqrt(a), 0.0, 1.0))
+}
+
+pub fn initial_bearing(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let p1: f64 = lat1 * std.f64.PI / 180.0
+    let p2: f64 = lat2 * std.f64.PI / 180.0
+    let dl: f64 = (lon2 - lon1) * std.f64.PI / 180.0
+    let x: f64 = std.f64.sin(dl) * std.f64.cos(p2)
+    let y: f64 = std.f64.cos(p1) * std.f64.sin(p2) - std.f64.sin(p1) * std.f64.cos(p2) * std.f64.cos(dl)
+    let d: f64 = std.f64.atan2(x, y) * 180.0 / std.f64.PI
+    d - 360.0 * std.f64.floor(d / 360.0)
+}
+
+pub fn solar_position(lat: f64, lon: f64, epoch_secs: i64) -> (f64, f64) {
+    let n: f64 = (epoch_secs.to_f64() - 946728000.0) / 86400.0
+    let l_raw: f64 = 280.460 + 0.9856474 * n
+    let l_deg: f64 = l_raw - 360.0 * std.f64.floor(l_raw / 360.0)
+    let g_raw: f64 = 357.528 + 0.9856003 * n
+    let g: f64 = (g_raw - 360.0 * std.f64.floor(g_raw / 360.0)) * std.f64.PI / 180.0
+    let lam_deg: f64 = l_deg + 1.915 * std.f64.sin(g) + 0.020 * std.f64.sin(2.0 * g)
+    let lam: f64 = lam_deg * std.f64.PI / 180.0
+    let eps: f64 = (23.439 - 0.0000004 * n) * std.f64.PI / 180.0
+    let ra: f64 = std.f64.atan2(std.f64.cos(eps) * std.f64.sin(lam), std.f64.cos(lam))
+    let dec: f64 = std.f64.asin(std.f64.sin(eps) * std.f64.sin(lam))
+    let gmst_raw: f64 = 18.697374558 + 24.06570982441908 * n
+    let gmst: f64 = gmst_raw - 24.0 * std.f64.floor(gmst_raw / 24.0)
+    let lst_raw: f64 = gmst + lon / 15.0
+    let lst: f64 = lst_raw - 24.0 * std.f64.floor(lst_raw / 24.0)
+    let ha: f64 = (lst * 15.0 - ra * 180.0 / std.f64.PI) * std.f64.PI / 180.0
+    let latr: f64 = lat * std.f64.PI / 180.0
+    let alt_arg: f64 = clamp_f(std.f64.sin(latr) * std.f64.sin(dec) + std.f64.cos(latr) * std.f64.cos(dec) * std.f64.cos(ha), -1.0, 1.0)
+    let alt: f64 = std.f64.asin(alt_arg) * 180.0 / std.f64.PI
+    let az_raw: f64 = std.f64.atan2(-std.f64.cos(dec) * std.f64.sin(ha), std.f64.cos(latr) * std.f64.sin(dec) - std.f64.sin(latr) * std.f64.cos(dec) * std.f64.cos(ha)) * 180.0 / std.f64.PI
+    let az: f64 = az_raw - 360.0 * std.f64.floor(az_raw / 360.0)
+    (alt, az)
+}
+
+pub fn pressure_tendency_label(change_hpa: Option<f64>, code: Option<i64>) -> str {
+    match code {
+        Option.Some(c) => {
+            match c {
+                0 => { return "increasing then decreasing" }
+                1 => { return "increasing then steady" }
+                2 => { return "increasing" }
+                3 => { return "decreasing or steady then increasing" }
+                4 => { return "steady" }
+                5 => { return "decreasing then increasing" }
+                6 => { return "decreasing then steady" }
+                7 => { return "decreasing" }
+                8 => { return "increasing or steady then decreasing" }
+                _ => {}
+            }
+        }
+        Option.None => {}
+    }
+    match change_hpa {
+        Option.None => "—",
+        Option.Some(v) => {
+            if v >= 0.5 { "rising" } else if v <= -0.5 { "falling" } else { "steady" }
+        }
+    }
+}
+
+pub fn kt(mps: Option<f64>) -> Option<f64> {
+    match mps {
+        Option.None => Option.None,
+        Option.Some(v) => Option.Some(v * KT_PER_MPS),
+    }
+}
+
+pub fn wx_precip_kind(wx: Option<str>) -> Option<str> {
+    match wx {
+        Option.None => Option.None,
+        Option.Some(w) => {
+            if w.is_empty() { return Option.None }
+            let u: str = std.text.upper(w)
+            if u.contains("SN") || u.contains("SG") || u.contains("IC") || u.contains("PL") || u.contains("GR") || u.contains("GS") {
+                return Option.Some("snow")
+            }
+            if u.contains("DZ") { return Option.Some("drizzle") }
+            if u.contains("RA") || u.contains("SH") || u.contains("TS") || u.contains("UP") {
+                return Option.Some("rain")
+            }
+            Option.None
+        }
+    }
+}
+
+// rows newest-first: (epoch, wx_code)
+pub fn precip_onset(rows: Vec<(i64, Option<str>)>) -> (Option<i64>, Option<str>) {
+    if rows.is_empty() { return (Option.None, Option.None) }
+    let first_wx: Option<str> = rows[0u64].1.clone()
+    let kind: Option<str> = wx_precip_kind(first_wx)
+    match kind {
+        Option.None => { return (Option.None, Option.None) }
+        Option.Some(_) => {}
+    }
+    let onset: i64 = rows[0u64].0
+    let i: u64 = 1u64
+    while i < rows.len() {
+        let k: Option<str> = wx_precip_kind(rows[i].1.clone())
+        match k {
+            Option.Some(kk) => { onset = rows[i].0; kind = Option.Some(kk) }
+            Option.None => { break }
+        }
+        i += 1u64
+    }
+    (Option.Some(onset), kind)
+}
+
+// ---- WMO / METAR wx English ----
+
+pub fn wmo_text(code: Option<i64>) -> (str, str) {
+    match code {
+        Option.None => ("—", "unknown"),
+        Option.Some(c) => {
+            match c {
+                0 => ("Clear", "clear"),
+                1 => ("Mainly clear", "clear"),
+                2 => ("Partly cloudy", "cloud"),
+                3 => ("Overcast", "cloud"),
+                45 => ("Fog", "fog"),
+                48 => ("Depositing rime fog", "fog"),
+                51 => ("Light drizzle", "rain"),
+                53 => ("Drizzle", "rain"),
+                55 => ("Dense drizzle", "rain"),
+                56 => ("Light freezing drizzle", "freezing"),
+                57 => ("Freezing drizzle", "freezing"),
+                61 => ("Light rain", "rain"),
+                63 => ("Rain", "rain"),
+                65 => ("Heavy rain", "rain"),
+                66 => ("Light freezing rain", "freezing"),
+                67 => ("Freezing rain", "freezing"),
+                71 => ("Light snow", "snow"),
+                73 => ("Snow", "snow"),
+                75 => ("Heavy snow", "snow"),
+                77 => ("Snow grains", "snow"),
+                80 => ("Light rain showers", "rain"),
+                81 => ("Rain showers", "rain"),
+                82 => ("Violent rain showers", "rain"),
+                85 => ("Light snow showers", "snow"),
+                86 => ("Snow showers", "snow"),
+                95 => ("Thunderstorm", "storm"),
+                96 => ("Thunderstorm with hail", "storm"),
+                99 => ("Thunderstorm with heavy hail", "storm"),
+                other => ("WMO ${other}", "unknown"),
+            }
+        }
+    }
+}
+
+pub fn glyph_for(kind: str) -> str {
+    match kind {
+        "clear" => "☀",
+        "cloud" => "☁",
+        "rain" => "☂",
+        "snow" => "❄",
+        "fog" => "≡",
+        "storm" => "↯",
+        "freezing" => "❄",
+        "mix" => "☂",
+        _ => "·",
+    }
+}
+
+fn wx_descriptor(pair: str) -> Option<str> {
+    match pair {
+        "MI" => Option.Some("shallow "),
+        "PR" => Option.Some("partial "),
+        "BC" => Option.Some("patches of "),
+        "DR" => Option.Some("drifting "),
+        "BL" => Option.Some("blowing "),
+        "SH" => Option.Some("showers of "),
+        "TS" => Option.Some("thunderstorm "),
+        "FZ" => Option.Some("freezing "),
+        _ => Option.None,
+    }
+}
+
+fn wx_phenomenon(pair: str) -> Option<str> {
+    match pair {
+        "DZ" => Option.Some("drizzle"),
+        "RA" => Option.Some("rain"),
+        "SN" => Option.Some("snow"),
+        "SG" => Option.Some("snow grains"),
+        "IC" => Option.Some("ice crystals"),
+        "PL" => Option.Some("ice pellets"),
+        "GR" => Option.Some("hail"),
+        "GS" => Option.Some("small hail"),
+        "UP" => Option.Some("unknown precip"),
+        "BR" => Option.Some("mist"),
+        "FG" => Option.Some("fog"),
+        "FU" => Option.Some("smoke"),
+        "VA" => Option.Some("volcanic ash"),
+        "DU" => Option.Some("dust"),
+        "SA" => Option.Some("sand"),
+        "HZ" => Option.Some("haze"),
+        "PY" => Option.Some("spray"),
+        "PO" => Option.Some("dust whirls"),
+        "SQ" => Option.Some("squalls"),
+        "FC" => Option.Some("funnel cloud"),
+        "SS" => Option.Some("sandstorm"),
+        "DS" => Option.Some("duststorm"),
+        _ => Option.None,
+    }
+}
+
+fn slice2(t: str, at: u64) -> str {
+    if at + 2u64 > t.len() { return "" }
+    let tail: view str = t[at..]
+    let head: view str = tail[0u64..2u64]
+    head.clone()
+}
+
+fn slice_from(t: str, at: u64) -> str {
+    if at >= t.len() { return "" }
+    let tail: view str = t[at..]
+    tail.clone()
+}
+
+fn decode_one_wx(token: str) -> str {
+    let mut_t: str = std.text.upper(token.trim())
+    if mut_t.is_empty() { return "" }
+    let intensity: str = ""
+    let t: str = mut_t.clone()
+    if t.starts_with("+") { intensity = "heavy "; t = slice_from(t, 1u64) }
+    else if t.starts_with("-") { intensity = "light "; t = slice_from(t, 1u64) }
+    else if t.starts_with("VC") { intensity = "vicinity "; t = slice_from(t, 2u64) }
+    let desc: str = ""
+    while t.len() >= 2u64 {
+        match wx_descriptor(slice2(t, 0u64)) {
+            Option.Some(d) => { desc.push(d); t = slice_from(t, 2u64) }
+            Option.None => { break }
+        }
+    }
+    let phenoms: Vec<str> = []
+    while t.len() >= 2u64 {
+        match wx_phenomenon(slice2(t, 0u64)) {
+            Option.Some(p) => { phenoms.push(p); t = slice_from(t, 2u64) }
+            Option.None => { break }
+        }
+    }
+    let body: str = ""
+    if phenoms.is_empty() {
+        body = desc.trim().clone()
+    } else {
+        body = std.text.join(phenoms, " and ")
+        if !desc.is_empty() { body = "${desc}${body}" }
+    }
+    "${intensity}${body}".trim().clone()
+}
+
+pub fn decode_metar_wx(wx: Option<str>) -> str {
+    match wx {
+        Option.None => "none",
+        Option.Some(w) => {
+            if w.trim().is_empty() { return "none" }
+            let parts: Vec<str> = []
+            for tok in w.split(" ") {
+                let d: str = decode_one_wx(tok)
+                if !d.is_empty() { parts.push(d) }
+            }
+            if parts.is_empty() { "none" } else { std.text.join(parts, ", ") }
+        }
+    }
+}
+
+pub fn wx_kind(wx: Option<str>, condition_kind: Option<str>) -> str {
+    let fallback: str = match condition_kind {
+        Option.Some(c) => c.clone(),
+        Option.None => "clear",
+    }
+    match wx {
+        Option.None => fallback,
+        Option.Some(w) => {
+            if w.is_empty() { return fallback }
+            let u: str = std.text.upper(w)
+            if u.contains("TS") { return "storm" }
+            if u.contains("SN") || u.contains("SG") || u.contains("IC") || u.contains("PL") || u.contains("GR") || u.contains("GS") {
+                return if u.contains("RA") { "mix" } else { "snow" }
+            }
+            if u.contains("FZ") { return "freezing" }
+            if u.contains("RA") || u.contains("DZ") || u.contains("SH") { return "rain" }
+            if u.contains("FG") || u.contains("BR") || u.contains("HZ") || u.contains("FU") { return "fog" }
+            fallback.clone()
+        }
+    }
+}
+
+// ---- Formatting ----
+
+pub fn fmt_fixed(v: Option<f64>, decimals: u64) -> str {
+    match v {
+        Option.None => "—",
+        Option.Some(x) => std.text.fmt_f64_fixed_ties_even(x, decimals),
+    }
+}
+
+pub fn fmt_temp(c: Option<f64>, u: Units, nowcast: bool) -> str {
+    let (v, unit): (Option<f64>, str) = conv_temp(c, u)
+    match v {
+        Option.None => "—",
+        Option.Some(x) => {
+            let body: str = if u is Units.Metric {
+                std.text.fmt_f64_fixed_ties_even(x, 1u64)
+            } else if nowcast {
+                std.text.fmt_f64_fixed_ties_even(x, 1u64)
+            } else {
+                std.text.fmt_f64_fixed_ties_even(x, 0u64)
+            }
+            "${body}${unit}"
+        }
+    }
+}
+
+pub fn fmt_temp_short(c: Option<f64>, u: Units, nowcast: bool) -> str { fmt_temp(c, u, nowcast) }
+
+pub fn hero_temp(c: Option<f64>, u: Units, nowcast: bool) -> (str, str) {
+    let (v, unit): (Option<f64>, str) = conv_temp(c, u)
+    match v {
+        Option.None => ("—", unit),
+        Option.Some(x) => {
+            if u is Units.Metric {
+                (std.text.fmt_f64_fixed_ties_even(x, 1u64), "°C")
+            } else if nowcast {
+                (std.text.fmt_f64_fixed_ties_even(x, 1u64), "°F")
+            } else {
+                (std.text.fmt_f64_fixed_ties_even(x, 0u64), "°F")
+            }
+        }
+    }
+}
+
+pub fn fmt_wind(o: Observation, u: Units) -> str {
+    let (spd, unit): (Option<f64>, str) = conv_wind(o.wind_mps, u)
+    match spd {
+        Option.None => "—",
+        Option.Some(s) => {
+            let d: str = compass16(o.wind_dir_deg)
+            let core: str = "$d ${std.text.fmt_f64_fixed_ties_even(s, 0u64)}"
+            let (gust, _gu): (Option<f64>, str) = conv_wind(o.wind_gust_mps, u)
+            match gust {
+                Option.Some(g) => {
+                    if g > s + 0.5 { core.push("g${std.text.fmt_f64_fixed_ties_even(g, 0u64)}") }
+                }
+                Option.None => {}
+            }
+            "${core} $unit"
+        }
+    }
+}
+
+pub fn fmt_wind_parts(o: Observation, u: Units) -> (str, str, str, str) {
+    let (spd, unit): (Option<f64>, str) = conv_wind(o.wind_mps, u)
+    let (gust, _gu): (Option<f64>, str) = conv_wind(o.wind_gust_mps, u)
+    let d: str = compass16(o.wind_dir_deg)
+    let gust_s: str = match gust {
+        Option.Some(g) => std.text.fmt_f64_fixed_ties_even(g, 0u64),
+        Option.None => "—",
+    }
+    let spd_s: str = match spd {
+        Option.None => "—",
+        Option.Some(s) => std.text.fmt_f64_fixed_ties_even(s, 0u64),
+    }
+    (d, spd_s, gust_s, unit)
+}
+
+pub fn fmt_press(hpa: Option<f64>, u: Units) -> str {
+    let (v, unit): (Option<f64>, str) = conv_pressure_slp(hpa, u)
+    match v {
+        Option.None => "—",
+        Option.Some(x) => {
+            if u is Units.Metric { "${std.text.fmt_f64_fixed_ties_even(x, 1u64)} $unit" }
+            else { "${std.text.fmt_f64_fixed_ties_even(x, 2u64)} $unit" }
+        }
+    }
+}
+
+pub fn fmt_vis(meters: Option<f64>, u: Units) -> str {
+    let (v, unit): (Option<f64>, str) = conv_vis(meters, u)
+    match v {
+        Option.None => "—",
+        Option.Some(x) => {
+            if u is Units.Metric {
+                if x >= 10.0 { "${std.text.fmt_f64_fixed_ties_even(x, 0u64)} $unit" }
+                else { "${std.text.fmt_f64_fixed_ties_even(x, 1u64)} $unit" }
+            } else if x >= 9.9 {
+                if unit == "sm" { "10+ $unit" } else { "10.00 $unit" }
+            } else {
+                "${std.text.fmt_f64_fixed_ties_even(x, 2u64)} $unit"
+            }
+        }
+    }
+}
+
+pub fn fmt_elev(meters: Option<f64>, u: Units) -> str {
+    let (v, _unit): (Option<f64>, str) = conv_elev(meters, u)
+    match v {
+        Option.None => "—",
+        Option.Some(x) => {
+            let (_v2, unit2): (Option<f64>, str) = conv_elev(meters, u)
+            "${std.text.fmt_f64_fixed_ties_even(x, 0u64)} $unit2"
+        }
+    }
+}
+
+pub fn fmt_dist(km: Option<f64>, u: Units) -> str {
+    let (v, unit): (Option<f64>, str) = conv_dist(km, u)
+    match v {
+        Option.None => "—",
+        Option.Some(x) => {
+            if x < 10.0 { "${std.text.fmt_f64_fixed_ties_even(x, 1u64)}$unit" }
+            else { "${std.text.fmt_f64_fixed_ties_even(x, 0u64)}$unit" }
+        }
+    }
+}
+
+pub fn fmt_height(ft: Option<f64>, u: Units) -> str {
+    let (v, unit): (Option<f64>, str) = conv_height_ft(ft, u)
+    match v {
+        Option.None => "—",
+        Option.Some(x) => {
+            if unit == "ft" { "${fmt_grouped_0(x)} ft" }
+            else { "${std.text.fmt_f64_fixed_ties_even(x, 0u64)} m" }
+        }
+    }
+}
+
+pub fn fmt_grouped_0(x: f64) -> str {
+    let neg: bool = x < 0.0
+    let ax: f64 = if neg { -x } else { x }
+    let whole: i64 = std.f64.floor(ax + 0.5).to_i64()
+    let digits: str = "${whole}"
+    let grouped: str = ""
+    let count: u64 = 0u64
+    while digits.len() > 0u64 {
+        let last: u64 = digits.len() - 1u64
+        let ch: str = slice_from(digits, last)
+        if count == 3u64 { grouped = ",${grouped}"; count = 0u64 }
+        grouped = "${ch}${grouped}"
+        digits = {
+            let head: view str = digits[0u64..last]
+            head.to_owned()
+        }
+        count += 1u64
+    }
+    if neg { "-${grouped}" } else { grouped }
+}
+
+pub fn fmt_precip(mm: Option<f64>, u: Units) -> str {
+    let (v, unit): (Option<f64>, str) = conv_precip(mm, u)
+    match v {
+        Option.None => "—",
+        Option.Some(x) => "${std.text.fmt_f64_fixed_ties_even(x, 2u64)} $unit",
+    }
+}
+
+pub fn fmt_wave(meters: Option<f64>, u: Units) -> str {
+    match meters {
+        Option.None => "—",
+        Option.Some(x) => {
+            if u is Units.Metric { "${std.text.fmt_f64_fixed_ties_even(x, 1u64)} m" }
+            else { "${std.text.fmt_f64_fixed_ties_even(x * FT_PER_M, 1u64)} ft" }
+        }
+    }
+}
+
+pub fn age_value(observed_at: i64, now: i64) -> str {
+    let sec: i64 = now - observed_at
+    if sec < 0i64 { sec = 0i64 }
+    if sec < 90i64 { return "${sec}s" }
+    if sec < 3600i64 { return "${sec / 60i64}m" }
+    if sec < 86400i64 {
+        let h: f64 = sec.to_f64() / 3600.0
+        if h < 10.0 { return "${std.text.fmt_f64_fixed_ties_even(h, 1u64)}h" }
+        return "${h.to_i64()}h"
+    }
+    "${sec / 86400i64}d"
+}
+
+pub fn age_clock(observed_at: Option<i64>, now: i64, kind: str, stale: bool, fetched_at: Option<i64>) -> str {
+    if kind == "nowcast" || kind == "blended" || kind == "model" {
+        if !stale { return "model" }
+        let at: Option<i64> = match fetched_at {
+            Option.Some(f) => Option.Some(f),
+            Option.None => observed_at,
+        }
+        match at {
+            Option.None => "model stale",
+            Option.Some(t) => "model stale ${age_value(t, now)}",
+        }
+    } else {
+        match observed_at {
+            Option.None => "—",
+            Option.Some(t) => age_value(t, now),
+        }
+    }
+}
+
+pub fn is_stale(observed_at: Option<i64>, now: i64, kind: str) -> bool {
+    if kind != "observation" { return false }
+    match observed_at {
+        Option.None => false,
+        Option.Some(t) => (now - t) > 1800i64,
+    }
+}
+
+pub fn condition_kind(o: Observation) -> str {
+    match o.wx_code {
+        Option.Some(w) => {
+            if !w.is_empty() { return wx_kind(Option.Some(w.clone()), Option.None) }
+        }
+        Option.None => {}
+    }
+    let c: str = std.text.lower(o.condition ?? "")
+    if c.contains("thunder") { return "storm" }
+    if c.contains("snow") || c.contains("sleet") { return "snow" }
+    if c.contains("rain") || c.contains("drizzle") || c.contains("shower") { return "rain" }
+    if c.contains("fog") || c.contains("mist") || c.contains("haze") { return "fog" }
+    if c.contains("cloud") || c.contains("overcast") { return "cloud" }
+    "clear"
+}
+
+pub fn condition_glyph(o: Observation) -> str { glyph_for(condition_kind(o)) }
+
+pub fn beaufort_line(o: Observation) -> str {
+    match o.wind_mps {
+        Option.None => "—",
+        Option.Some(_) => {
+            let (force, label): (i64, str) = beaufort(o.wind_mps)
+            "B$force $label"
+        }
+    }
+}
+
+pub fn meter(frac_in: f64, width: u64) -> str {
+    let frac: f64 = clamp_f(frac_in, 0.0, 1.0)
+    let n: u64 = std.f64.floor(frac * width.to_f64() + 0.5).to_u64()
+    "${std.text.repeat("█", n)}${std.text.repeat("░", width - n)}"
+}
+
+pub fn half_meter(frac_in: f64, width: u64) -> str {
+    let frac: f64 = clamp_f(frac_in, 0.0, 1.0)
+    let cells: u64 = std.f64.floor(frac * width.to_f64() * 2.0 + 0.5).to_u64()
+    let full: u64 = cells / 2u64
+    let rem: u64 = cells % 2u64
+    let out: str = std.text.repeat("█", full)
+    if rem == 1u64 { out.push("▌") }
+    let used: u64 = full + rem
+    if used < width { out.push(std.text.repeat(" ", width - used)) }
+    out
+}
+
+pub fn spark(values: Vec<f64>, width: u64) -> str {
+    if values.is_empty() {
+        let w: u64 = if width < 4u64 { width } else { 4u64 }
+        return std.text.repeat("·", w)
+    }
+    let blocks: [str] = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let lo: f64 = values[0u64]
+    let hi: f64 = values[0u64]
+    for v in values {
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    let span: f64 = hi - lo
+    if span == 0.0 { span = 1.0 }
+    let n: u64 = values.len()
+    let count: u64 = n
+    if n > width { count = width }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < count {
+        let idx_pos: u64 = if n > width {
+            (i.to_f64() * (n.to_f64() / width.to_f64())).to_u64()
+        } else { i }
+        let v: f64 = values[idx_pos]
+        let bi: i64 = std.f64.floor((v - lo) / span * 7.0).to_i64()
+        if bi < 0i64 { bi = 0i64 }
+        if bi > 7i64 { bi = 7i64 }
+        out.push(blocks[bi.to_u64()])
+        i += 1u64
+    }
+    out
+}
+
+pub fn vis_dots(meters: Option<f64>, n: u64) -> str {
+    match meters {
+        Option.None => "—",
+        Option.Some(m) => {
+            let frac: f64 = clamp_f(m / 16093.44, 0.0, 1.0)
+            let filled: u64 = std.f64.floor(frac * n.to_f64() + 0.5).to_u64()
+            "${std.text.repeat("●", filled)}${std.text.repeat("○", n - filled)}"
+        }
+    }
+}
+
+pub fn coords_str(lat: f64, lon: f64) -> str {
+    let ns: str = if lat >= 0.0 { "N" } else { "S" }
+    let ew: str = if lon >= 0.0 { "E" } else { "W" }
+    let alat: f64 = if lat >= 0.0 { lat } else { -lat }
+    let alon: f64 = if lon >= 0.0 { lon } else { -lon }
+    "${std.text.fmt_f64_fixed_ties_even(alat, 2u64)}°$ns ${std.text.fmt_f64_fixed_ties_even(alon, 2u64)}°$ew"
+}
+
+pub fn iso_utc(epoch_secs: i64) -> str {
+    let ts = std.time.Timestamp { ns: epoch_secs * 1000000000i64 }
+    std.time.format_rfc3339(ts)
+}
+
+pub fn hhmm_utc(epoch_secs: i64) -> str {
+    let s: str = iso_utc(epoch_secs)
+    let head: view str = s[11u64..16u64]
+    head.to_owned()
+}
+
+pub fn hhmm_offset(epoch_secs: i64, offset_secs: i64) -> str {
+    hhmm_utc(epoch_secs + offset_secs)
+}
+
+pub fn station_offset_line(o: Observation, pin: Pin, u: Units) -> str {
+    match o.station {
+        Option.None => {
+            if o.kind != "observation" { "model grid at pin" } else { "no station" }
+        }
+        Option.Some(st) => {
+            let bits: Vec<str> = []
+            match o.distance_km {
+                Option.Some(_) => {
+                    let d: str = fmt_dist(o.distance_km, u)
+                    let br: str = o.bearing ?? ""
+                    let piece: str = "$d $br of pin".trim().clone()
+                    // trim() above only trims ends; rebuild cleanly:
+                    piece = if br.is_empty() { "$d of pin" } else { "$d $br of pin" }
+                    bits.push(piece)
+                }
+                Option.None => {}
+            }
+            match o.elev_delta_m {
+                Option.Some(_) => {
+                    let (v, eu): (Option<f64>, str) = conv_elev(o.elev_delta_m, u)
+                    match v {
+                        Option.Some(x) => {
+                            let sign: str = if x >= 0.0 { "+" } else { "" }
+                            bits.push("elev ${fmt_elev(st.elevation_m, u)} ($sign${std.text.fmt_f64_fixed_ties_even(x, 0u64)} $eu)")
+                        }
+                        Option.None => {}
+                    }
+                }
+                Option.None => {
+                    match st.elevation_m {
+                        Option.Some(_) => { bits.push("elev ${fmt_elev(st.elevation_m, u)}") }
+                        Option.None => {}
+                    }
+                }
+            }
+            if bits.is_empty() { st.id.clone() } else { std.text.join(bits, " · ") }
+        }
+    }
+}
+
+pub fn precip_onset_phrase(o: Observation, now: i64) -> Option<str> {
+    match o.precip_onset_at {
+        Option.None => Option.None,
+        Option.Some(at) => {
+            match o.precip_onset_kind {
+                Option.None => Option.None,
+                Option.Some(kind) => {
+                    if kind.is_empty() { Option.None }
+                    else { Option.Some("$kind started ${age_value(at, now)} ago") }
+                }
+            }
+        }
+    }
+}
+
+pub fn copy_summary(s: Snapshot, u: Units) -> str {
+    match s.primary() {
+        Option.None => "${s.pin.name}: no observation",
+        Option.Some(o) => {
+            let oo: Observation = o.to_owned()
+            let t: str = fmt_temp(oo.temperature_c, u, oo.kind != "observation")
+            let w: str = fmt_wind(oo, u)
+            let p: str = fmt_press(oo.slp_hpa, u)
+            let age: str = age_clock(oo.observed_at, s.fetched_at, oo.kind, oo.stale, Option.Some(oo.fetched_at))
+            let wx: str = oo.wx_text ?? oo.condition ?? ""
+            let out: str = "${s.pin.name}  $t  $wx  $w  $p  ${oo.source_label} $age"
+            if s.pin.guessed { out.push("  (${coords_str(s.pin.lat, s.pin.lon)})") }
+            out
+        }
+    }
+}
+
+test "units roundtrip" {
+    assert c_to_f(100.0) == 212.0
+    assert f_to_c(212.0) == 100.0
+    let (v, unit): (Option<f64>, str) = conv_wind(Option.Some(10.0), Units.Aviation)
+    assert unit == "kt"
+    assert v == .Some(19.4384449244)
+}
+
+test "derived rh and wetbulb" {
+    let rh: f64 = rh_from_temp_dew(20.0, 10.0)
+    assert rh > 51.0 && rh < 54.0
+    let wb: f64 = wetbulb_stull(20.0, 52.0)
+    assert wb > 12.0 && wb < 16.0
+    let (app, formula): (Option<f64>, Option<str>) = apparent(Option.Some(35.0), Option.Some(70.0), Option.None)
+    assert formula == .Some("heat-index")
+    assert app is Option.Some(_)
+    let (app2, formula2): (Option<f64>, Option<str>) = apparent(Option.Some(-5.0), Option.None, Option.Some(10.0))
+    assert formula2 == .Some("wind-chill")
+    assert app2 is Option.Some(_)
+}
+
+test "compass and beaufort" {
+    assert compass16(Option.Some(0.0)) == "N"
+    assert compass16(Option.Some(90.0)) == "E"
+    assert compass16(Option.None) == "VRB"
+    let (f, label): (i64, str) = beaufort(Option.Some(0.1))
+    assert f == 0 && label == "calm"
+}
+
+test "haversine known distance" {
+    let d: f64 = haversine_km(36.198, -95.888, 36.2, -95.9)
+    assert d > 0.0 && d < 2.0
+}
+
+test "age and stale" {
+    assert age_value(1000i64, 1045i64) == "45s"
+    assert age_value(1000i64, 4600i64) == "1.0h"
+    assert is_stale(Option.Some(0i64), 1801i64, "observation")
+    assert !is_stale(Option.Some(0i64), 1801i64, "nowcast")
+}
+
+test "wmo and wx decode" {
+    let (phrase, kind): (str, str) = wmo_text(Option.Some(63))
+    assert phrase == "Rain" && kind == "rain"
+    assert decode_metar_wx(Option.Some("-RA BR")) == "light rain, mist"
+    assert wx_kind(Option.Some("TSRA"), Option.None) == "storm"
+    assert glyph_for("rain") == "☂"
+}
+
+test "fmt temp precision contract" {
+    // Observations render whole °F; nowcasts keep a decimal; metric keeps a decimal.
+    assert fmt_temp(Option.Some(21.37), Units.Imperial, false) == "70°F"
+    assert fmt_temp(Option.Some(21.37), Units.Imperial, true) == "70.5°F"
+    assert fmt_temp(Option.Some(21.37), Units.Metric, false) == "21.4°C"
+    assert fmt_temp(Option.None, Units.Metric, false) == "—"
+}
+
+test "solar position sane" {
+    let (alt, az): (f64, f64) = solar_position(36.2, -95.9, 1750000000i64)
+    assert alt > -90.0 && alt < 90.0
+    assert az >= 0.0 && az < 360.0
+}

@@ -1,0 +1,1937 @@
+namespace wxnow.tui
+
+// Full-screen console. Mirrors src/wxnow/tui/*.py screens (console,
+// matrix, search + picker, pins, mosaic, alerts, help, explain,
+// stations, radar loop) on pkg/tui. Fetches run on a long-lived worker
+// task fed by a request channel; results return over the runtime's rx
+// channel with a wake, so the UI never blocks on the network.
+
+pub enum Msg {
+    MainDone(Option<str>, Result<wxnow.core.Snapshot, str>),
+    MosaicDone(str, wxnow.core.Snapshot),
+    StationsDone(Vec<StationObs>),
+    SearchHits(Vec<wxnow.fetch.PlaceHit>),
+}
+
+pub enum Req {
+    FetchMain { query: Option<str>, station: Option<str>, cfg: wxnow.fetch.Config, offline: bool },
+    FetchPin { pin: wxnow.core.Pin, cfg: wxnow.fetch.Config, offline: bool },
+    FetchMosaic { queries: Vec<str>, cfg: wxnow.fetch.Config, offline: bool, light: bool },
+    FetchStations { pin: wxnow.core.Pin, cfg: wxnow.fetch.Config, offline: bool },
+    FetchSearch { q: str, cfg: wxnow.fetch.Config },
+}
+
+pub struct StationObs {
+    pub id: str = "",
+    pub name: str = "",
+    pub kind: str = "metar",
+    pub lat: f64 = 0.0,
+    pub lon: f64 = 0.0,
+    pub distance_km: f64 = 0.0,
+    pub bearing: str = "",
+    pub temperature_c: Option<f64> = Option.None,
+    pub observed_at: Option<i64> = Option.None,
+    pub too_far: bool = false,
+}
+
+pub struct App {
+    pub cfg: wxnow.fetch.Config = wxnow.fetch.Config {},
+    pub query: str = "",
+    pub snap: Option<wxnow.core.Snapshot> = Option.None,
+    pub loading: bool = false,
+    pub screen: str = "console",
+    pub back_screen: str = "console",
+    pub input: str = "",
+    pub recent_idx: i64 = -1i64,
+    pub scroll: i64 = 0,
+    pub cursor: u64 = 0,
+    pub explain_field: str = "temperature",
+    pub show_raw: bool = true,
+    pub sys_offset: i64 = 0,
+    pub cols: u64 = 80,
+    pub rows: u64 = 24,
+    pub recents: Vec<str> = [],
+    pub stations: Vec<StationObs> = [],
+    pub choices: Vec<wxnow.fetch.PlaceHit> = [],
+    pub mosaic: Vec<(str, wxnow.core.Snapshot)> = [],
+    pub radar_playing: bool = false,
+    pub radar_loop: bool = true,
+    pub radar_speed_ms: i64 = 500,
+    pub radar_started_ms: i64 = 0,
+    pub radar_idx: i64 = -1i64,
+    pub radar_big: bool = false,
+    pub pane_idx: u64 = 0,
+    pub status: str = "",
+}
+
+fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000i64
+}
+
+fn fmt0(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 0u64)
+}
+
+fn fmt1(x: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(x, 1u64)
+}
+
+fn slice_str(s: str, a: u64, b: u64) -> str {
+    if a >= s.len() || b > s.len() || a > b { return "" }
+    let v: view str = s[a..b]
+    v.clone()
+}
+
+fn truncate_cp(s: str, width: u64) -> str {
+    // codepoint-count truncation (render.blood has its own copy for cards)
+    let out: str = ""
+    let n: u64 = 0u64
+    for c in s.chars() {
+        if n >= width { break }
+        out.push_scalar(c)
+        n += 1u64
+    }
+    out
+}
+
+fn clock_hhmm(epoch: i64, offset_secs: i64) -> str {
+    let iso: str = wxnow.core.iso_utc(epoch + offset_secs)
+    if iso.len() >= 16u64 {
+        "${slice_str(iso.clone(), 11u64, 16u64)}"
+    } else {
+        iso.clone()
+    }
+}
+
+// ---- Stations (pure builders + bbox fetch) ----
+
+pub fn stations_from_snapshot(snap: wxnow.core.Snapshot) -> Vec<StationObs> {
+    let out: Vec<StationObs> = []
+    for o in snap.observations.clone() {
+        if o.kind != "observation" { continue }
+        match o.station.clone() {
+            Option.Some(st) => {
+                let dup: bool = false
+                for existing in out.clone() {
+                    if existing.id == st.id { dup = true }
+                }
+                if dup { continue }
+                let dist: f64 = o.distance_km ?? 0.0
+                let brg: str = match o.bearing.clone() {
+                    Option.Some(b) => b.clone(),
+                    Option.None => wxnow.core.compass8(Option.Some(wxnow.core.initial_bearing(snap.pin.lat, snap.pin.lon, st.lat, st.lon))),
+                }
+                let kind: str = if st.kind == "buoy" { "buoy" } else if o.source_id == "nws" { "nws" } else { "metar" }
+                out.push(StationObs {
+                    id: st.id.clone(),
+                    name: st.name.clone(),
+                    kind: kind.clone(),
+                    lat: st.lat,
+                    lon: st.lon,
+                    distance_km: dist,
+                    bearing: brg.clone(),
+                    temperature_c: o.temperature_c,
+                    observed_at: o.observed_at,
+                    too_far: dist > 40.0,
+                })
+            }
+            Option.None => {}
+        }
+    }
+    sort_stations(out.clone())
+}
+
+pub fn stations_from_rows(rows: Vec<std.json.Value>, pin: wxnow.core.Pin) -> Vec<StationObs> {
+    let out: Vec<StationObs> = []
+    for row in rows.clone() {
+        match (wxnow.fetch.jf_str_num(row.clone(), "lat"), wxnow.fetch.jf_str_num(row.clone(), "lon")) {
+            (Option.Some(la), Option.Some(lo)) => {
+                let dist: f64 = wxnow.core.haversine_km(pin.lat, pin.lon, la, lo)
+                if dist > 80.0 { continue }
+                let icao: str = wxnow.fetch.js(row.clone(), "icaoId") ?? ""
+                if icao.is_empty() { continue }
+                let name: str = wxnow.fetch.js(row.clone(), "name") ?? icao.clone()
+                let observed: Option<i64> = match wxnow.fetch.jf(row.clone(), "obsTime") {
+                    Option.Some(f) => Option.Some(f.to_i64()),
+                    Option.None => Option.None,
+                }
+                out.push(StationObs {
+                    id: icao.clone(),
+                    name: name.trim().clone(),
+                    kind: "metar",
+                    lat: la,
+                    lon: lo,
+                    distance_km: dist,
+                    bearing: wxnow.core.compass8(Option.Some(wxnow.core.initial_bearing(pin.lat, pin.lon, la, lo))),
+                    temperature_c: wxnow.fetch.jf(row.clone(), "temp"),
+                    observed_at: observed,
+                    too_far: dist > 40.0,
+                })
+            }
+            _ => {}
+        }
+    }
+    sort_stations(out.clone())
+}
+
+pub fn sort_stations(list: Vec<StationObs>) -> Vec<StationObs> {
+    let remaining: Vec<StationObs> = list.clone()
+    let out: Vec<StationObs> = []
+    while !remaining.is_empty() {
+        let min_idx: u64 = 0u64
+        let min_d: f64 = remaining[0u64].distance_km
+        let scan: u64 = 0u64
+        while scan < remaining.len() {
+            if remaining[scan].distance_km < min_d {
+                min_d = remaining[scan].distance_km
+                min_idx = scan
+            }
+            scan += 1u64
+        }
+        out.push(remaining[min_idx].clone())
+        let _rm: bool = try { remaining.remove(min_idx)?; true } catch { _ => false }
+    }
+    out
+}
+
+pub fn stations_merged(snap: Option<wxnow.core.Snapshot>, extra: Vec<StationObs>) -> Vec<StationObs> {
+    let merged: Vec<StationObs> = []
+    match snap.clone() {
+        Option.Some(s) => {
+            for st in stations_from_snapshot(s.clone()) {
+                merged.push(st.clone())
+            }
+        }
+        Option.None => {}
+    }
+    for st in extra.clone() {
+        let replaced: bool = false
+        let rebuilt: Vec<StationObs> = []
+        for existing in merged.clone() {
+            if existing.id == st.id {
+                if st.distance_km < existing.distance_km {
+                    rebuilt.push(st.clone())
+                } else {
+                    rebuilt.push(existing.clone())
+                }
+                replaced = true
+            } else {
+                rebuilt.push(existing.clone())
+            }
+        }
+        if replaced {
+            merged = rebuilt.clone()
+        } else {
+            merged.push(st.clone())
+        }
+    }
+    sort_stations(merged.clone())
+}
+
+pub fn fetch_station_rows(pin: wxnow.core.Pin, cfg: wxnow.fetch.Config) -> Vec<StationObs> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let bbox: str = "${wxnow.fetch.fmt4(pin.lat - 0.75)},${wxnow.fetch.fmt4(pin.lon - 0.75)},${wxnow.fetch.fmt4(pin.lat + 0.75)},${wxnow.fetch.fmt4(pin.lon + 0.75)}"
+    let url: str = "https://aviationweather.gov/api/data/metar?bbox=${bbox}&format=json"
+    let src_stale: bool = false
+    match wxnow.fetch.get_json(url.clone(), 60i64, cfg.clone(), mut src_stale) {
+        Result.Ok(Option.Some(body)) => {
+            if body.is_array() {
+                let rows: Vec<std.json.Value> = []
+                let i: u64 = 0u64
+                while i < body.len() {
+                    match wxnow.fetch.jat(body.clone(), i) {
+                        Option.Some(r) => { rows.push(r.clone()) }
+                        Option.None => {}
+                    }
+                    i += 1u64
+                }
+                stations_from_rows(rows.clone(), pin.clone())
+            } else {
+                []
+            }
+        }
+        _ => [],
+    }
+}
+
+// ---- Recents ----
+
+fn recents_path(cfg: wxnow.fetch.Config) -> Option<str> {
+    match wxnow.fetch.cache_dir_of(cfg.clone()) {
+        Option.Some(d) => {
+            if d.ends_with("/http") {
+                Option.Some("${slice_str(d.clone(), 0u64, d.len() - 5u64)}/recents.json")
+            } else {
+                Option.Some("${d}/recents.json")
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+pub fn load_recents(cfg: wxnow.fetch.Config) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let path: str = match recents_path(cfg.clone()) {
+        Option.Some(p) => p,
+        Option.None => { return out }
+    }
+    let text: str = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "" }
+    if text.is_empty() { return out }
+    let v: std.json.Value = match wxnow.fetch.parse_json_text(text.clone()) {
+        Option.Some(x) => x,
+        Option.None => { return out }
+    }
+    if !v.is_array() { return out }
+    let i: u64 = 0u64
+    while i < v.len() && out.len() < 8u64 {
+        match wxnow.fetch.jat(v.clone(), i) {
+            Option.Some(item) => {
+                match item.as_str() {
+                    Option.Some(s) => {
+                        if !s.is_empty() { out.push(s.clone()) }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn remember_recent(cfg: wxnow.fetch.Config, query: str) -> () needs { std.sys.Fs } {
+    let q: str = query.trim().clone()
+    if q.is_empty() || std.text.lower(q.clone()) == "ip" { return () }
+    let path: str = match recents_path(cfg.clone()) {
+        Option.Some(p) => p,
+        Option.None => { return () }
+    }
+    let old: Vec<str> = load_recents(cfg.clone())
+    let items: Vec<str> = [q.clone()]
+    for x in old.clone() {
+        if std.text.lower(x.clone()) != std.text.lower(q.clone()) {
+            items.push(x.clone())
+        }
+    }
+    let kept: Vec<str> = []
+    for x in items.clone() {
+        if kept.len() < 8u64 { kept.push(x.clone()) }
+    }
+    let parts: Vec<str> = []
+    for x in kept.clone() {
+        parts.push("\"${json_escape(x.clone())}\"")
+    }
+    let payload: str = "[${std.text.join(parts.clone(), ", ")}]"
+    let parent_try: Option<str> = try { Option.Some(std.path.parent(path.clone())?) } catch { _ => Option.None }
+    match parent_try {
+        Option.Some(parent) => {
+            let _m: bool = try { std.sys.Fs.make_dir_all(parent.clone())?; true } catch { _ => false }
+        }
+        Option.None => {}
+    }
+    let _w: bool = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(payload.clone()))?; true } catch { _ => false }
+}
+
+fn json_escape(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out
+}
+
+// ---- Explain (port of explain.py) ----
+
+fn explain_temp(c: Option<f64>, u: wxnow.core.Units) -> str {
+    match c {
+        Option.None => "—",
+        Option.Some(v) => {
+            if u is wxnow.core.Units.Metric {
+                "${fmt1(v)}°C"
+            } else {
+                "${fmt0(wxnow.core.c_to_f(v))}°F"
+            }
+        }
+    }
+}
+
+pub fn explain_field(field: str, snap: wxnow.core.Snapshot, u: wxnow.core.Units) -> (str, str) {
+    let o: wxnow.core.Observation = match snap.primary() {
+        Option.Some(pv) => pv.to_owned(),
+        Option.None => { return ("No observation.", "Nothing to explain yet.") }
+    }
+    match field.clone() {
+        "feels" => {
+            let formula: str = o.apparent_formula.clone() ?? "dry-bulb"
+            if formula == "heat-index" {
+                return ("Feels ${explain_temp(o.apparent_c, u)} by the NWS heat-index (Rothfusz) formula.".clone(), "Heat index is shade, light wind, and humidity. Direct sun will feel worse.")
+            }
+            if formula == "wind-chill" {
+                return ("Feels ${explain_temp(o.apparent_c, u)} by the NWS 2001 wind-chill formula.".clone(), "Wind-chill is for exposed skin. It is not the thermometer, and it is not a forecast.")
+            }
+            ("Feels like the dry-bulb (${explain_temp(o.temperature_c, u)}). No heat-index or wind-chill envelope.".clone(), "Heat index needs ~80°F+; wind chill needs ~50°F and a few mph of wind.")
+        }
+        "dew" => {
+            let spread_v: Option<f64> = match (o.temperature_c, o.dewpoint_c) {
+                (Option.Some(t), Option.Some(d)) => Option.Some(t - d),
+                _ => Option.None,
+            }
+            let rh_v: Option<f64> = match (o.temperature_c, o.dewpoint_c) {
+                (Option.Some(t), Option.Some(d)) => Option.Some(wxnow.core.rh_from_temp_dew(t, d)),
+                _ => o.humidity_pct,
+            }
+            let gloss: str = match spread_v {
+                Option.Some(sp) => {
+                    if sp < 2.0 {
+                        "Air is holding almost as much water as it can; glasses will fog."
+                    } else if sp < 5.0 {
+                        "Moist. Skin and air feel sticky; fog is plausible overnight if it cools."
+                    } else if (o.dewpoint_c ?? -99.0) >= 21.0 {
+                        "A dew point this high is muggy. Running will feel heavier than the thermometer."
+                    } else if (o.dewpoint_c ?? 99.0) <= 5.0 {
+                        "Dry air. Lips crack, static snaps, wildfire weather if the wind is up."
+                    } else {
+                        "Dew point is the temperature where this air would saturate. It is the honest moisture number."
+                    }
+                }
+                Option.None => {
+                    if (o.dewpoint_c ?? -99.0) >= 21.0 {
+                        "A dew point this high is muggy. Running will feel heavier than the thermometer."
+                    } else if (o.dewpoint_c ?? 99.0) <= 5.0 {
+                        "Dry air. Lips crack, static snaps, wildfire weather if the wind is up."
+                    } else {
+                        "Dew point is the temperature where this air would saturate. It is the honest moisture number."
+                    }
+                }
+            }
+            let tail: str = match (spread_v, rh_v) {
+                (Option.Some(sp), Option.Some(rh)) => " · spread ${fmt1(sp)}° · RH ${fmt0(rh)}%.".clone(),
+                _ => ".",
+            }
+            ("Dew point ${explain_temp(o.dewpoint_c, u)}${tail}".clone(), gloss.clone())
+        }
+        "wetbulb" => ("Wet-bulb ${explain_temp(o.wetbulb_c, u)} via Stull 2011 from T and RH.".clone(), "Wet-bulb is the limit of evaporative cooling. Outdoor labor gets dangerous as it climbs through the upper 20s °C."),
+        "humidity" => {
+            match o.humidity_pct {
+                Option.None => ("No humidity reported.", "Relative humidity needs T and dew point, or a hygrometer."),
+                Option.Some(rh) => {
+                    let gloss2: str = if rh >= 90.0 {
+                        "Nearly saturated. Expect dew, fog, or precip that lingers."
+                    } else if rh <= 25.0 {
+                        "Dry. Static, dry eyes, and fire weather if the wind is up."
+                    } else {
+                        "Relative humidity is water vapor vs what the air could hold at this temperature. It is not a rain chance."
+                    }
+                    ("Relative humidity ${fmt0(rh)}%.".clone(), gloss2.clone())
+                }
+            }
+        }
+        "pressure" => {
+            let tend: str = o.pressure_tendency.clone() ?? "unknown"
+            let extra: str = match o.pressure_change_hpa {
+                Option.Some(ch) => {
+                    let sign: str = if ch >= 0.0 { "+" } else { "" }
+                    " 3-hour change ${sign}${fmt1(ch)} hPa."
+                }
+                Option.None => "",
+            }
+            let first: str = match o.slp_hpa {
+                Option.Some(p) => "Sea-level pressure ${fmt1(p)} hPa, ${tend}.${extra}".clone(),
+                Option.None => "Pressure ${tend}.".clone(),
+            }
+            (first.clone(), "A falling 3-hour tendency is the classic METAR tell that weather is deteriorating. This is now, not a forecast.")
+        }
+        "wind" => {
+            let (force, label): (i64, str) = wxnow.core.beaufort(o.wind_mps)
+            let from_dir: str = wxnow.core.compass16(o.wind_dir_deg)
+            ("Wind from ${from_dir} at Beaufort ${force} (${label}).".clone(), "Direction is where the wind comes from. Gusts are the peak in the observation period, not a forecast max.")
+        }
+        "visibility" => {
+            match o.visibility_m {
+                Option.None => ("No visibility reported.", "Many model nowcasts omit vis; METAR is the ground truth here."),
+                Option.Some(vm) => {
+                    let km: f64 = vm / 1000.0
+                    let cat: str = if km < 1.0 {
+                        "IFR or worse — fog, heavy precip, or smoke."
+                    } else if km < 5.0 {
+                        "Reduced. Haze, mist, or light precip is likely in the METAR."
+                    } else {
+                        "Good. Aviation VFR if the ceiling agrees."
+                    }
+                    ("Visibility ${fmt1(km)} km.".clone(), cat.clone())
+                }
+            }
+        }
+        "uv" => {
+            match o.uv_index {
+                Option.None => ("No UV index from the live sources.", "UV here is a nowcast extra, not a station sensor."),
+                Option.Some(uvv) => ("UV index ${fmt0(uvv)}.".clone(), "This is a modeled clear-sky-ish index at the pin, not a rooftop pyranometer unless a station reports one."),
+            }
+        }
+        "aqi" => {
+            match o.aqi_us {
+                Option.None => ("No AQI on the board.", "Air quality is a separate feed (Open-Meteo AQ / AirNow), not the METAR."),
+                Option.Some(aqv) => ("US AQI ${fmt0(aqv)} (${o.aqi_category.clone() ?? "—"}).".clone(), "AQI is a nowcast of pollutants at the pin. Weather and air are different instruments on the same panel."),
+            }
+        }
+        "sky" => {
+            if o.clouds.is_empty() {
+                (o.condition.clone() ?? "No cloud layers in this observation.", "CLR/SKC means the ceilometer saw empty. CAVOK is vis ≥ 10 km and no significant cloud.")
+            } else {
+                let bits: Vec<str> = []
+                for c in o.clouds.clone() {
+                    match c.base_ft {
+                        Option.Some(ft) => { bits.push("${c.cover} ${fmt0(ft)} ft") }
+                        Option.None => { bits.push(c.cover.clone()) }
+                    }
+                }
+                let ceil: str = match o.ceiling_ft {
+                    Option.Some(ft) => " Ceiling ${fmt0(ft)} ft.".clone(),
+                    Option.None => " No ceiling (no BKN/OVC).",
+                }
+                ("Clouds: ${std.text.join(bits.clone(), ", ")}.${ceil}".clone(), "Ceiling is the lowest broken or overcast layer. FEW/SCT do not make a ceiling.")
+            }
+        }
+        "precip" => {
+            let wx: str = o.wx_text.clone() ?? "none"
+            let code_part: str = match o.wx_code.clone() {
+                Option.Some(c) => " (${c})".clone(),
+                Option.None => "",
+            }
+            ("Present weather: ${wx}${code_part}.".clone(), "This is what is happening now — type and intensity — not a chance of rain later.")
+        }
+        "station" => {
+            match o.station.clone() {
+                Option.None => ("No station. This is a model nowcast at the pin.", "City-level weather is a lie; the station is the truth."),
+                Option.Some(st) => {
+                    let dist: str = match o.distance_km {
+                        Option.Some(d) => "${fmt1(d)} km ${o.bearing.clone() ?? ""} of pin".trim().clone(),
+                        Option.None => "at pin",
+                    }
+                    let elev: str = match o.elev_delta_m {
+                        Option.Some(dv) => {
+                            let sign: str = if dv >= 0.0 { "+" } else { "" }
+                            ", ${sign}${fmt0(dv)} m vs pin"
+                        }
+                        Option.None => "",
+                    }
+                    ("${st.id} ${st.name} is ${dist}${elev}.".clone(), "The reading belongs to the station, not the city name you typed.")
+                }
+            }
+        }
+        "sources" => {
+            let n: u64 = snap.observations.len()
+            let conflict_note: Option<wxnow.core.Spread> = Option.None
+            for sp in snap.spreads.clone() {
+                if sp.conflict && conflict_note is Option.None { conflict_note = Option.Some(sp.clone()) }
+            }
+            match conflict_note.clone() {
+                Option.Some(c) => ("${n} sources on the board. ${c.field} disagrees by ${fmt1(c.spread_value)} ${c.unit}.".clone(), "A METAR and a model nowcast are different kinds of truth. They are shown as peers, not averaged."),
+                Option.None => ("${n} sources agree within threshold.".clone(), "Agreement is not certainty — it can mean they share an upstream observation."),
+            }
+        }
+        _ => {
+            let extra: str = ""
+            for sp in snap.spreads.clone() {
+                if sp.conflict && sp.field == "temperature_c" {
+                    extra = " Sources disagree by ${fmt1(sp.spread_value)}°. That is the story, not a bug."
+                }
+            }
+            ("Air temperature at 2 m is ${explain_temp(o.temperature_c, u)} from ${o.source_label}.".clone(), "This is a station reading (or a model fill if labeled nowcast), not tomorrow's high.${extra}".clone())
+        }
+    }
+}
+
+pub fn explain_fields() -> Vec<str> {
+    ["temperature", "feels", "dew", "wetbulb", "humidity", "pressure", "wind", "visibility", "sky", "precip", "uv", "aqi", "station", "sources"]
+}
+
+// ---- Screen text builders (pure) ----
+
+fn wrap_text(s: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = ""
+    for word in s.split(" ") {
+        let w: str = word.clone()
+        if cur.is_empty() {
+            cur = w.clone()
+        } else if cur.len() + 1u64 + w.len() <= width {
+            cur = "${cur} ${w}"
+        } else {
+            out.push(cur.clone())
+            cur = w.clone()
+        }
+    }
+    if !cur.is_empty() || out.is_empty() {
+        out.push(cur.clone())
+    }
+    out
+}
+
+fn alert_lines(snap: wxnow.core.Snapshot) -> Vec<str> {
+    let lines: Vec<str> = []
+    if snap.alerts.is_empty() {
+        lines.push("No alerts in effect for this point.")
+        return lines
+    }
+    let first: bool = true
+    for a in snap.alerts.clone() {
+        if !first {
+            lines.push("")
+            lines.push("───")
+            lines.push("")
+        }
+        first = false
+        lines.push("${a.event}  ${a.severity}")
+        lines.push(a.headline.clone())
+        lines.push("")
+        let desc: str = truncate_cp(a.description.clone(), 1800u64)
+        for wln in wrap_text(desc.clone(), 96u64) {
+            lines.push(wln.clone())
+        }
+        match a.instruction.clone() {
+            Option.Some(ins) => {
+                lines.push("")
+                lines.push(ins.clone())
+            }
+            Option.None => {}
+        }
+    }
+    lines
+}
+
+fn help_lines() -> Vec<str> {
+    [
+        "wxnow  ·  observation console  ·  zero forecast",
+        "",
+        "/   search place or station      s   cycle primary source",
+        "u   units metric/imperial/av     r   refresh now",
+        "x   choose official station",
+        "p   pin current                  o   organize pins (reorder / delete)",
+        "w   watch mosaic                 shift+p  cycle preset",
+        "shift+r  animated radar loop",
+        "↑↓  move panes / scroll          1–9  saved places",
+        "enter  source matrix             m   raw METAR / payload",
+        "a   alerts full text             e   explain this number",
+        "c   copy summary                 ?   this overlay",
+        "tab  move panes                  q   quit",
+        "",
+        "City-level weather is a lie; the station is the truth.",
+    ]
+}
+
+pub fn screen_lines(s: App, cols: u64, rows: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    let width: u64 = if cols > 100u64 { 100u64 } else if cols < 40u64 { 40u64 } else { cols }
+    if s.screen == "matrix" {
+        match s.snap.clone() {
+            Option.Some(snap) => {
+                for l in wxnow.render.matrix_text(snap.clone(), s.cfg.units, s.explain_field.clone()) {
+                    lines.push(l.clone())
+                }
+                if s.show_raw {
+                    match snap.primary() {
+                        Option.Some(pv) => {
+                            let o: wxnow.core.Observation = pv.to_owned()
+                            match o.raw_metar.clone() {
+                                Option.Some(raw) => {
+                                    lines.push("")
+                                    lines.push(raw.clone())
+                                }
+                                Option.None => {}
+                            }
+                            match o.raw_payload.clone() {
+                                Option.Some(v) => { lines.push(v.encode()) }
+                                Option.None => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+                return lines
+            }
+            Option.None => {
+                lines.push("no snapshot yet")
+                return lines
+            }
+        }
+    }
+    if s.screen == "search" {
+        lines.push("search  place · ICAO · IATA · lat,lon · ZIP")
+        lines.push("")
+        lines.push("> ${s.input}▌")
+        lines.push("")
+        let rec_line: str = if s.recents.is_empty() { "no recents yet" } else { std.text.join(s.recents.clone(), "  ·  ") }
+        lines.push("recents  ${rec_line}")
+        lines.push("")
+        lines.push("favorites")
+        let fi: u64 = 0u64
+        for f in s.cfg.favorites.clone() {
+            lines.push("  ${fi + 1u64}  ${f}")
+            fi += 1u64
+        }
+        return lines
+    }
+    if s.screen == "choice" {
+        lines.push("choose location")
+        lines.push("")
+        let ci: u64 = 0u64
+        for hit in s.choices.clone() {
+            let mark: str = if ci == s.cursor { "▸" } else { " " }
+            lines.push("${mark} ${hit.name}")
+            lines.push("   ${hit.extra}")
+            ci += 1u64
+        }
+        lines.push("")
+        lines.push("enter select · esc back")
+        return lines
+    }
+    if s.screen == "pins" {
+        lines.push("pins — ↑↓ move · shift+↑↓ reorder · d delete · enter open · esc back")
+        lines.push("")
+        if s.cfg.favorites.is_empty() {
+            lines.push("no pins yet — press p on a place to pin it")
+        }
+        let pi: u64 = 0u64
+        for f in s.cfg.favorites.clone() {
+            let mark: str = if pi == s.cursor { "▸" } else { " " }
+            let here: str = if f == s.query { "  (current)" } else { "" }
+            lines.push("${mark} ${pi + 1u64}  ${f}${here}")
+            pi += 1u64
+        }
+        return lines
+    }
+    if s.screen == "mosaic" {
+        lines.push("watch mosaic — enter opens · esc back")
+        lines.push("")
+        let want: Vec<str> = mosaic_queries(s.clone())
+        let wi: u64 = 0u64
+        for q in want.clone() {
+            let _wi_mark: str = if wi == s.cursor { "▸ " } else { "  " }
+            let found: Option<wxnow.core.Snapshot> = Option.None
+            for (mq, ms) in s.mosaic.clone() {
+                if mq == q { found = Option.Some(ms.clone()) }
+            }
+            match found.clone() {
+                Option.Some(ms) => {
+                    let mline: str = wxnow.render.mosaic_line(ms.clone(), s.cfg.units)
+                    let detail: str = match ms.primary() {
+                        Option.Some(pv) => {
+                            let mo: wxnow.core.Observation = pv.to_owned()
+                            let rh_s3: str = match mo.humidity_pct {
+                                Option.Some(rhv) => "${fmt0(rhv)}%",
+                                Option.None => "—",
+                            }
+                            let age3: str = wxnow.core.age_clock(mo.observed_at, ms.fetched_at, mo.kind.clone(), mo.stale, Option.Some(mo.fetched_at))
+                            "    wind ${wxnow.core.fmt_wind(mo.clone(), s.cfg.units)} · RH ${rh_s3} · SLP ${wxnow.core.fmt_press(mo.slp_hpa, s.cfg.units)} · ${age3}".clone()
+                        }
+                        Option.None => "",
+                    }
+                    let alert_part: str = if ms.alerts.is_empty() { "" } else { "  ⚠ ${ms.alerts[0u64].event}".clone() }
+                    let first_line: bool = true
+                    for l in mline.split("\n") {
+                        if first_line {
+                            lines.push("${_wi_mark}${l.clone()}")
+                            first_line = false
+                        } else {
+                            lines.push("  ${l.clone()}")
+                        }
+                    }
+                    if !detail.is_empty() {
+                        lines.push("  ${detail}${alert_part}")
+                    }
+                }
+                Option.None => { lines.push("${_wi_mark}${q}  fetching…") }
+            }
+            wi += 1u64
+        }
+        return lines
+    }
+    if s.screen == "alerts" {
+        match s.snap.clone() {
+            Option.Some(snap) => {
+                for l in alert_lines(snap.clone()) {
+                    lines.push(l.clone())
+                }
+            }
+            Option.None => { lines.push("No alerts in effect for this point.") }
+        }
+        return lines
+    }
+    if s.screen == "help" {
+        for l in help_lines() {
+            lines.push(l.clone())
+        }
+        return lines
+    }
+    if s.screen == "explain" {
+        match s.snap.clone() {
+            Option.Some(snap) => {
+                let (title, body): (str, str) = explain_field(s.explain_field.clone(), snap.clone(), s.cfg.units)
+                lines.push("FIELD ${s.explain_field}")
+                lines.push("")
+                for l in wrap_text(title.clone(), width) {
+                    lines.push(l.clone())
+                }
+                lines.push("")
+                for l in wrap_text(body.clone(), width) {
+                    lines.push(l.clone())
+                }
+                lines.push("")
+                lines.push("tab field · esc back")
+            }
+            Option.None => { lines.push("Nothing to explain yet.") }
+        }
+        return lines
+    }
+    if s.screen == "stations" {
+        lines.push("official stations — enter locks station · esc back")
+        lines.push("")
+        let merged: Vec<StationObs> = stations_merged(s.snap.clone(), s.stations.clone())
+        if merged.is_empty() {
+            lines.push("no stations in range")
+        }
+        let si: u64 = 0u64
+        for st in merged.clone() {
+            let mark: str = if si == s.cursor { "▸" } else { " " }
+            let temp_s: str = wxnow.core.fmt_temp(st.temperature_c, s.cfg.units, false)
+            let age_s: str = match (st.observed_at, s.snap.clone()) {
+                (Option.Some(at), Option.Some(sn)) => wxnow.core.age_clock(Option.Some(at), sn.fetched_at, "observation", false, Option.None),
+                _ => "—",
+            }
+            let far: str = if st.too_far { "  ⚠ >40km" } else { "" }
+            lines.push("${mark} ${st.id}  ${truncate_cp(st.name.clone(), 28u64)}  ${fmt1(st.distance_km)}km ${st.bearing}  ${temp_s}  ${age_s}${far}")
+            si += 1u64
+        }
+        return lines
+    }
+    if s.screen == "radar" {
+        match s.snap.clone() {
+            Option.Some(snap) => {
+                match snap.radar.clone() {
+                    Option.Some(r) => {
+                        if r.frames.is_empty() {
+                            lines.push("no radar frames available")
+                            return lines
+                        }
+                        let idx: u64 = radar_current_idx(s.clone())
+                        let fr: wxnow.core.RadarFrame = r.frames[idx].clone()
+                        let play_mark: str = if s.radar_playing { "▶" } else { "❚❚" }
+                        let age_s: str = match fr.age_secs {
+                            Option.Some(a) => "${fmt0(a)}s ago",
+                            Option.None => "age unknown",
+                        }
+                        lines.push("wxnow · radar loop · ${snap.pin.name}")
+                        lines.push("frame ${idx + 1u64}/${r.frames.len()}  ${clock_hhmm(fr.at, eff_offset(s.clone()))}  ${age_s}  ${play_mark} ${s.radar_speed_ms}ms ${if s.radar_loop { "loop" } else { "ping-pong" }}")
+                        lines.push("")
+                        match fr.grid.clone() {
+                            Option.Some(g) => {
+                                for gl in g.split("\n") {
+                                    lines.push(gl.clone())
+                                }
+                            }
+                            Option.None => { lines.push("(no grid)") }
+                        }
+                        lines.push("")
+                        lines.push("space play/pause · ←/→ step · l loop · f fullscreen · 1-5 speed · esc back · historical frames only")
+                    }
+                    Option.None => { lines.push("no radar data available") }
+                }
+            }
+            Option.None => { lines.push("no radar data available") }
+        }
+        return lines
+    }
+    // console (default)
+    match s.snap.clone() {
+        Option.Some(snap) => {
+            let eff: i64 = match snap.pin.utc_offset_secs {
+                Option.Some(v) => v,
+                Option.None => s.sys_offset,
+            }
+            let card: str = wxnow.render.render_card(snap.clone(), s.cfg.units, width, eff, false, s.show_raw, wxnow.fetch.pal_from_cfg(s.cfg.clone()))
+            if s.loading {
+                lines.push("fetching…")
+                lines.push("")
+            }
+            for l in card.split("\n") {
+                lines.push(l.clone())
+            }
+        }
+        Option.None => {
+            lines.push("wxnow · observation console")
+            lines.push("")
+            if s.loading {
+                lines.push("fetching ${s.query}…")
+            } else if !s.status.is_empty() {
+                lines.push(s.status.clone())
+            } else {
+                lines.push("press / to search, r to refresh")
+            }
+        }
+    }
+    lines
+}
+
+fn eff_offset(s: App) -> i64 {
+    match s.snap.clone() {
+        Option.Some(snap) => match snap.pin.utc_offset_secs {
+            Option.Some(v) => v,
+            Option.None => s.sys_offset,
+        },
+        Option.None => s.sys_offset,
+    }
+}
+
+pub fn radar_current_idx(s: App) -> u64 {
+    let frames_len: u64 = match s.snap.clone() {
+        Option.Some(sn) => match sn.radar.clone() {
+            Option.Some(r) => r.frames.len(),
+            Option.None => 0u64,
+        },
+        Option.None => 0u64,
+    }
+    if frames_len == 0u64 { return 0u64 }
+    if s.radar_idx >= 0i64 {
+        let idx0: u64 = s.radar_idx.to_u64()
+        return if idx0 < frames_len { idx0 } else { frames_len - 1u64 }
+    }
+    0u64
+}
+
+fn radar_auto_idx(s: App, now: i64) -> u64 {
+    let frames_len: u64 = match s.snap.clone() {
+        Option.Some(sn) => match sn.radar.clone() {
+            Option.Some(r) => r.frames.len(),
+            Option.None => 0u64,
+        },
+        Option.None => 0u64,
+    }
+    if frames_len == 0u64 { return 0u64 }
+    let speed: i64 = if s.radar_speed_ms < 50i64 { 50i64 } else { s.radar_speed_ms }
+    let step: i64 = (now - s.radar_started_ms) / speed
+    let step_u: u64 = if step < 0i64 { 0u64 } else { step.to_u64() }
+    if s.radar_loop {
+        step_u % frames_len
+    } else if frames_len == 1u64 {
+        0u64
+    } else {
+        let cycle: u64 = 2u64 * frames_len - 2u64
+        let m: u64 = step_u % cycle
+        if m < frames_len { m } else { cycle - m }
+    }
+}
+
+fn mosaic_queries(s: App) -> Vec<str> {
+    let qs: Vec<str> = []
+    if !s.query.is_empty() && !s.cfg.favorites.contains(s.query.clone()) {
+        qs.push(s.query.clone())
+    }
+    for f in s.cfg.favorites.clone() {
+        if !qs.contains(f.clone()) {
+            qs.push(f.clone())
+        }
+    }
+    let kept: Vec<str> = []
+    for q in qs.clone() {
+        if kept.len() < 6u64 { kept.push(q.clone()) }
+    }
+    kept
+}
+
+pub fn copy_summary(snap: wxnow.core.Snapshot, u: wxnow.core.Units) -> str {
+    match snap.primary() {
+        Option.Some(pv) => {
+            let o: wxnow.core.Observation = pv.to_owned()
+            let t: str = wxnow.core.fmt_temp(o.temperature_c, u, o.kind != "observation")
+            let w: str = wxnow.core.fmt_wind(o.clone(), u)
+            let p: str = wxnow.core.fmt_press(o.slp_hpa, u)
+            let age: str = wxnow.core.age_clock(o.observed_at, snap.fetched_at, o.kind.clone(), o.stale, Option.Some(o.fetched_at))
+            let wx: str = o.wx_text.clone() ?? o.condition.clone() ?? ""
+            let coords_part: str = if snap.pin.guessed { "  (${wxnow.core.coords_str(snap.pin.lat, snap.pin.lon)})" } else { "" }
+            "${snap.pin.name}  ${t}  ${wx}  ${w}  ${p}  ${o.source_label} ${age}${coords_part}"
+        }
+        Option.None => "${snap.pin.name}: no observation".clone(),
+    }
+}
+
+fn footer_line(s: App) -> str {
+    let base: str = "q quit/back · / search · s source · u units · r refresh · enter matrix · e explain · ? help"
+    if !s.status.is_empty() {
+        "${s.status}  ·  ${base}"
+    } else if s.loading {
+        "fetching…  ·  ${base}"
+    } else {
+        base.clone()
+    }
+}
+
+fn line_style(plain: str, abs_idx: i64, hero_idx: i64, snap: Option<wxnow.core.Snapshot>, pal: wxnow.core.OmarchyPal) -> (u32, bool, bool) {
+    if abs_idx == 0i64 { return (pal.accent, true, false) }
+    if plain.starts_with("● LIVE") { return (pal.green, false, false) }
+    if plain.starts_with("● OFFLINE") { return (pal.urgent, false, false) }
+    if abs_idx == hero_idx && hero_idx >= 0i64 { return (pal.yellow, true, false) }
+    if plain == "SKY / CLOUD LAYERS" || plain == "WIND + PRECIP NOW" || plain.starts_with("SOURCE") || plain.starts_with("PRIMARY") {
+        return (pal.cyan, false, false)
+    }
+    if plain.starts_with("△") { return (pal.urgent, true, false) }
+    if plain == "sources agree within threshold" { return (pal.muted, false, true) }
+    if plain.starts_with("⚠") { return (pal.urgent, true, false) }
+    match snap.clone() {
+        Option.Some(sn) => {
+            if sn.warnings.contains(plain.clone()) { return (pal.yellow, false, false) }
+        }
+        Option.None => {}
+    }
+    (pal.fg, false, false)
+}
+
+fn render_lines(mut v: tui.View<Msg>, all_lines: Vec<str>, s: App, pal: wxnow.core.OmarchyPal) -> () {
+    let rows: u64 = if s.rows < 2u64 { 2u64 } else { s.rows }
+    let body_rows: u64 = rows - 1u64
+    let total: i64 = all_lines.len().to_i64()
+    let start0: i64 = s.scroll
+    let start: i64 = start0
+    if start < 0i64 { start = 0i64 }
+    let max_start: i64 = total - body_rows.to_i64()
+    if start > max_start { start = max_start }
+    if start < 0i64 { start = 0i64 }
+    let hero_idx: i64 = match s.snap.clone() {
+        Option.Some(sn) => {
+            match sn.primary() {
+                Option.Some(_) => 3i64,
+                Option.None => -1i64,
+            }
+        }
+        Option.None => -1i64,
+    }
+    v.col_keyed("root", width: .Fill, height: .Fill) { v =>
+        let i: u64 = start.to_u64()
+        let shown: u64 = 0u64
+        while i + shown < all_lines.len() && shown < body_rows {
+            let plain: str = all_lines[i + shown].clone()
+            let (fg, bold, dim): (u32, bool, bool) = line_style(plain.clone(), (start + shown.to_i64()), hero_idx, s.snap.clone(), pal.clone())
+            let opts: tui.TextOptions = tui.TextOptions { foreground: tui.Color.rgb(((fg / 65536u32) % 256u32).to_u8(), ((fg / 256u32) % 256u32).to_u8(), (fg % 256u32).to_u8()), bold: bold, dim: dim }
+            v.text_untrusted(plain.clone(), opts)
+            shown += 1u64
+        }
+        let foot: str = truncate_cp(footer_line(s.clone()), s.cols)
+        let foot_opts: tui.TextOptions = tui.TextOptions { foreground: tui.Color.rgb(((pal.muted / 65536u32) % 256u32).to_u8(), ((pal.muted / 256u32) % 256u32).to_u8(), (pal.muted % 256u32).to_u8()) }
+        v.text_untrusted(foot.clone(), foot_opts)
+    }
+}
+
+fn draw_app(mut s: App, mut v: tui.View<Msg>) -> () needs { std.sys.Clock } {
+    let cols: u64 = v.width().to_u64()
+    let rows: u64 = v.height().to_u64()
+    s.cols = cols
+    s.rows = rows
+    let pal: wxnow.core.OmarchyPal = wxnow.fetch.pal_from_cfg(s.cfg.clone())
+    if s.screen == "radar" && s.radar_playing && s.radar_idx < 0i64 {
+        let auto: u64 = radar_auto_idx(s.clone(), now_ms())
+        s.radar_idx = auto.to_i64()
+        let fixed_lines: Vec<str> = screen_lines(s.clone(), cols, rows)
+        s.radar_idx = -1i64
+        render_lines(mut v, fixed_lines.clone(), s.clone(), pal.clone())
+        return ()
+    }
+    let all_lines: Vec<str> = screen_lines(s.clone(), cols, rows)
+    render_lines(mut v, all_lines.clone(), s.clone(), pal.clone())
+}
+
+// ---- Worker ----
+
+fn send_msg(sink: std.sync.Sink<Msg>, msg: Msg, waker: terminal.Waker) -> () needs { terminal.TermWakeSys } {
+    let _sent: Result<(), std.sync.SendError<Msg>> = std.sync.Sink.send(sink, msg.clone())
+    let _w: i32 = waker.wake()
+}
+
+fn worker_loop(req_ch: std.sync.Channel<Req>, sink: std.sync.Sink<Msg>, waker: terminal.Waker) -> () needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    while true {
+        let req: Req = try { req_ch.recv()? } catch { _ => { return () } }
+        match req.clone() {
+            Req.FetchMain { query, station, cfg, offline } => {
+                let r: Result<wxnow.core.Snapshot, str> = wxnow.fetch.fetch_snapshot(query.clone(), station.clone(), cfg.clone(), offline)
+                send_msg(sink, Msg.MainDone(query.clone(), r.clone()), waker)
+            }
+            Req.FetchPin { pin, cfg, offline } => {
+                let pin_query: str = pin.query.clone()
+                let r: Result<wxnow.core.Snapshot, str> = wxnow.fetch.fetch_snapshot_resolved(pin.clone(), cfg.clone(), offline, false)
+                send_msg(sink, Msg.MainDone(Option.Some(pin_query), r.clone()), waker)
+            }
+            Req.FetchMosaic { queries, cfg, offline, light } => {
+                for q in queries.clone() {
+                    match wxnow.fetch.fetch_snapshot_light(Option.Some(q.clone()), Option.None, cfg.clone(), offline, light) {
+                        Result.Ok(snap) => { send_msg(sink, Msg.MosaicDone(q.clone(), snap.clone()), waker) }
+                        Result.Err(_) => {}
+                    }
+                }
+            }
+            Req.FetchStations { pin, cfg, offline } => {
+                let list: Vec<StationObs> = fetch_station_rows(pin.clone(), cfg.clone())
+                send_msg(sink, Msg.StationsDone(list.clone()), waker)
+            }
+            Req.FetchSearch { q, cfg } => {
+                let hits: Vec<wxnow.fetch.PlaceHit> = match wxnow.fetch.nominatim_search(q.clone(), cfg.clone(), 5u64) {
+                    Result.Ok(h) => h.clone(),
+                    Result.Err(_) => [],
+                }
+                send_msg(sink, Msg.SearchHits(hits.clone()), waker)
+            }
+        }
+    }
+}
+
+// ---- Message + key handling ----
+
+fn cache_upsert(mut s: App, snap: wxnow.core.Snapshot) -> () {
+    let replaced: bool = false
+    let rebuilt: Vec<(str, wxnow.core.Snapshot)> = []
+    for (mq, ms) in s.mosaic.clone() {
+        if mq == snap.pin.query.clone() {
+            rebuilt.push((mq.clone(), snap.clone()))
+            replaced = true
+        } else {
+            rebuilt.push((mq.clone(), ms.clone()))
+        }
+    }
+    if replaced {
+        s.mosaic = rebuilt.clone()
+    } else {
+        s.mosaic.push((snap.pin.query.clone(), snap.clone()))
+    }
+}
+
+fn prefetch_window(cfg: wxnow.fetch.Config) -> i64 {
+    if cfg.refresh_secs < 60i64 { 60i64 } else { cfg.refresh_secs }
+}
+
+fn prefetch_needed(s: App, now: i64) -> bool {
+    let window: i64 = prefetch_window(s.cfg.clone())
+    let checked: u64 = 0u64
+    for f in s.cfg.favorites.clone() {
+        if checked >= 6u64 { break }
+        checked += 1u64
+        if f == s.query { continue }
+        let found_fresh: bool = false
+        for (mq, ms) in s.mosaic.clone() {
+            if mq == f && now - ms.fetched_at <= window { found_fresh = true }
+        }
+        if !found_fresh { return true }
+    }
+    false
+}
+
+fn maybe_prefetch(s: App, req_sink: std.sync.Sink<Req>) -> () needs { std.sys.Clock } {
+    if prefetch_needed(s.clone(), wxnow.fetch.now_epoch()) {
+        let qs: Vec<str> = []
+        for f in s.cfg.favorites.clone() {
+            if f != s.query && qs.len() < 6u64 { qs.push(f.clone()) }
+        }
+        if !qs.is_empty() {
+            let _sent: Result<(), std.sync.SendError<Req>> = std.sync.Sink.send(req_sink, Req.FetchMosaic { queries: qs.clone(), cfg: s.cfg.clone(), offline: s.cfg.offline, light: true })
+        }
+    }
+}
+
+fn on_msg(mut s: App, move m: Msg, req_sink: std.sync.Sink<Req>) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
+    match move m {
+        Msg.MainDone(qreq, r) => {
+            let stale_req: bool = match qreq.clone() {
+                Option.Some(q) => !s.query.is_empty() && q != s.query,
+                Option.None => false,
+            }
+            match r {
+                Result.Ok(snap) => {
+                    cache_upsert(mut s, snap.clone())
+                    if !stale_req {
+                        s.snap = Option.Some(snap.clone())
+                        s.loading = false
+                        s.scroll = 0i64
+                        maybe_prefetch(s.clone(), req_sink)
+                    }
+                }
+                Result.Err(e) => {
+                    if !stale_req {
+                        s.loading = false
+                        s.status = "fetch failed: ${e}".clone()
+                    }
+                }
+            }
+            tui.Action.Redraw
+        }
+        Msg.MosaicDone(q, snap) => {
+            let replaced: bool = false
+            let rebuilt: Vec<(str, wxnow.core.Snapshot)> = []
+            for (mq, ms) in s.mosaic.clone() {
+                if mq == q {
+                    rebuilt.push((mq.clone(), snap.clone()))
+                    replaced = true
+                } else {
+                    rebuilt.push((mq.clone(), ms.clone()))
+                }
+            }
+            if replaced {
+                s.mosaic = rebuilt.clone()
+            } else {
+                s.mosaic.push((q.clone(), snap.clone()))
+            }
+            tui.Action.Redraw
+        }
+        Msg.StationsDone(list) => {
+            s.stations = list.clone()
+            tui.Action.Redraw
+        }
+        Msg.SearchHits(hits) => {
+            if hits.len() == 1u64 {
+                let hit: wxnow.fetch.PlaceHit = hits[0u64].clone()
+                goto_placehit(mut s, hit, req_sink)
+            } else if hits.is_empty() {
+                s.status = "no places found"
+            } else {
+                s.choices = hits.clone()
+                s.cursor = 0u64
+                s.screen = "choice"
+            }
+            tui.Action.Redraw
+        }
+    }
+}
+
+fn drop_last_char(s: str) -> str {
+    if s.is_empty() { return "" }
+    let cut: u64 = s.floor_char_boundary(s.len() - 1u64)
+    slice_str(s.clone(), 0u64, cut)
+}
+
+fn goto_query(mut s: App, q: str, req_sink: std.sync.Sink<Req>) -> () needs { std.sys.Fs, std.sys.Clock } {
+    let query_s: str = q.trim().clone()
+    if query_s.is_empty() { return () }
+    remember_recent(s.cfg.clone(), query_s.clone())
+    s.recents = load_recents(s.cfg.clone())
+    let now: i64 = wxnow.fetch.now_epoch()
+    let window: i64 = prefetch_window(s.cfg.clone())
+    let cached_snap: Option<wxnow.core.Snapshot> = Option.None
+    for (mq, ms) in s.mosaic.clone() {
+        if mq == query_s && now - ms.fetched_at <= window {
+            cached_snap = Option.Some(ms.clone())
+        }
+    }
+    s.query = query_s.clone()
+    match cached_snap.clone() {
+        Option.Some(cs) => {
+            s.snap = Option.Some(cs.clone())
+            s.status = "live (cached) — refreshing…"
+        }
+        Option.None => { s.status = "" }
+    }
+    s.loading = true
+    s.screen = "console"
+    s.scroll = 0i64
+    let _sent: Result<(), std.sync.SendError<Req>> = std.sync.Sink.send(req_sink, Req.FetchMain { query: Option.Some(query_s.clone()), station: Option.None, cfg: s.cfg.clone(), offline: s.cfg.offline })
+}
+
+fn goto_placehit(mut s: App, hit: wxnow.fetch.PlaceHit, req_sink: std.sync.Sink<Req>) -> () {
+    let pin: wxnow.core.Pin = wxnow.core.Pin {
+        query: s.query.clone(),
+        name: hit.name.clone(),
+        lat: hit.lat,
+        lon: hit.lon,
+        resolver: "nominatim",
+    }
+    s.loading = true
+    s.screen = "console"
+    s.scroll = 0i64
+    s.status = ""
+    let _sent: Result<(), std.sync.SendError<Req>> = std.sync.Sink.send(req_sink, Req.FetchPin { pin: pin, cfg: s.cfg.clone(), offline: s.cfg.offline })
+}
+
+
+pub fn pane_list() -> Vec<(str, str)> {
+    [
+        ("hero", "temperature"), ("station", "station"), ("g-hum", "humidity"),
+        ("g-pres", "pressure"), ("g-wind", "wind"), ("g-vis", "visibility"),
+        ("g-uv", "uv"), ("g-aqi", "aqi"), ("sky", "sky"), ("windprecip", "precip"),
+        ("radar", "precip"), ("tide", "precip"), ("sources", "sources"),
+    ]
+}
+
+fn cycle_pane(mut s: App, delta: i64) -> () {
+    let panes: Vec<(str, str)> = pane_list()
+    let n: i64 = panes.len().to_i64()
+    let idx: i64 = (s.pane_idx.to_i64() + delta) % n
+    if idx < 0i64 { idx += n }
+    s.pane_idx = idx.to_u64()
+    s.explain_field = panes[s.pane_idx].1.clone()
+    s.status = "pane: ${panes[s.pane_idx].0} (${s.explain_field})".clone()
+}
+
+fn cycle_field(s: App, delta: i64) -> str {
+    let fields: Vec<str> = explain_fields()
+    let idx: i64 = 0i64
+    let fi: u64 = 0u64
+    while fi < fields.len() {
+        if fields[fi] == s.explain_field { idx = fi.to_i64() }
+        fi += 1u64
+    }
+    let n: i64 = fields.len().to_i64()
+    let next: i64 = (idx + delta) % n
+    if next < 0i64 { next += n }
+    fields[next.to_u64()].clone()
+}
+
+fn handle_key(mut s: App, ev: terminal.Event, req_sink: std.sync.Sink<Req>) -> tui.Action needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    match ev {
+        terminal.Event.Key { code, mods, kind: _k, key: _kk, us_key: _uk } => {
+            let shift: bool = (mods & terminal.MOD_SHIFT) != 0u8
+            let screen: str = s.screen.clone()
+            if screen == "search" {
+                if code == terminal.KEY_ESCAPE {
+                    s.screen = "console"
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_ENTER {
+                    let q: str = s.input.trim().clone()
+                    if q.is_empty() {
+                        s.screen = "console"
+                        return tui.Action.Redraw
+                    }
+                    let kind: str = wxnow.fetch.classify(q.clone())
+                    if kind == "place" {
+                        s.loading = true
+                        s.status = "searching…"
+                        let _sent: Result<(), std.sync.SendError<Req>> = std.sync.Sink.send(req_sink, Req.FetchSearch { q: q.clone(), cfg: s.cfg.clone() })
+                    } else {
+                        goto_query(mut s, q.clone(), req_sink)
+                    }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_BACKSPACE {
+                    s.input = drop_last_char(s.input.clone())
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_UP || code == terminal.KEY_DOWN {
+                    if !s.recents.is_empty() {
+                        let delta: i64 = if code == terminal.KEY_UP { -1i64 } else { 1i64 }
+                        let n: i64 = s.recents.len().to_i64()
+                        let next: i64 = s.recent_idx + delta
+                        if next < 0i64 { next = n - 1i64 }
+                        if next >= n { next = 0i64 }
+                        s.recent_idx = next
+                        s.input = s.recents[next.to_u64()].clone()
+                    }
+                    return tui.Action.Redraw
+                }
+                if code >= 32u32 {
+                    s.input.push_scalar(code)
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+            if screen == "choice" {
+                if code == terminal.KEY_ESCAPE || code == 113u32 {
+                    s.screen = "console"
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_UP || code == 107u32 {
+                    if s.cursor > 0u64 { s.cursor -= 1u64 }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_DOWN || code == 106u32 {
+                    if s.cursor + 1u64 < s.choices.len() { s.cursor += 1u64 }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_ENTER {
+                    if s.cursor < s.choices.len() {
+                        let hit: wxnow.fetch.PlaceHit = s.choices[s.cursor].clone()
+                        let pin: wxnow.core.Pin = wxnow.core.Pin {
+                            query: s.query.clone(),
+                            name: hit.name.clone(),
+                            lat: hit.lat,
+                            lon: hit.lon,
+                            resolver: "nominatim",
+                        }
+                        remember_recent(s.cfg.clone(), s.query.clone())
+                        s.recents = load_recents(s.cfg.clone())
+                        s.loading = true
+                        s.screen = "console"
+                        s.scroll = 0i64
+                        let _sent: Result<(), std.sync.SendError<Req>> = std.sync.Sink.send(req_sink, Req.FetchPin { pin: pin, cfg: s.cfg.clone(), offline: s.cfg.offline })
+                    }
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+            if screen == "pins" {
+                if code == terminal.KEY_ESCAPE || code == 111u32 || code == 113u32 {
+                    s.screen = "console"
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_UP && shift {
+                    if s.cursor > 0u64 && s.cursor < s.cfg.favorites.len() {
+                        let tmp: str = s.cfg.favorites[s.cursor - 1u64].clone()
+                        s.cfg.favorites[s.cursor - 1u64] = s.cfg.favorites[s.cursor].clone()
+                        s.cfg.favorites[s.cursor] = tmp
+                        s.cursor -= 1u64
+                        wxnow.fetch.save_config(s.cfg.clone())
+                    }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_DOWN && shift {
+                    if s.cursor + 1u64 < s.cfg.favorites.len() {
+                        let tmp2: str = s.cfg.favorites[s.cursor + 1u64].clone()
+                        s.cfg.favorites[s.cursor + 1u64] = s.cfg.favorites[s.cursor].clone()
+                        s.cfg.favorites[s.cursor] = tmp2
+                        s.cursor += 1u64
+                        wxnow.fetch.save_config(s.cfg.clone())
+                    }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_UP || code == 107u32 {
+                    if s.cursor > 0u64 { s.cursor -= 1u64 }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_DOWN || code == 106u32 {
+                    if s.cursor + 1u64 < s.cfg.favorites.len() { s.cursor += 1u64 }
+                    return tui.Action.Redraw
+                }
+                if code == 100u32 {
+                    if s.cursor < s.cfg.favorites.len() {
+                        let removed: str = s.cfg.favorites[s.cursor].clone()
+                        let kept: Vec<str> = []
+                        let ki: u64 = 0u64
+                        while ki < s.cfg.favorites.len() {
+                            if ki != s.cursor { kept.push(s.cfg.favorites[ki].clone()) }
+                            ki += 1u64
+                        }
+                        s.cfg.favorites = kept.clone()
+                        if s.cfg.default_location.clone() == Option.Some(removed.clone()) {
+                            s.cfg.default_location = if kept.is_empty() { Option.None } else { Option.Some(kept[0u64].clone()) }
+                        }
+                        wxnow.fetch.save_config(s.cfg.clone())
+                        if s.cursor >= s.cfg.favorites.len() && s.cursor > 0u64 { s.cursor -= 1u64 }
+                        s.status = "unpinned ${removed}".clone()
+                    }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_ENTER {
+                    if s.cursor < s.cfg.favorites.len() {
+                        let q: str = s.cfg.favorites[s.cursor].clone()
+                        goto_query(mut s, q, req_sink)
+                    }
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+            if screen == "stations" {
+                let merged: Vec<StationObs> = stations_merged(s.snap.clone(), s.stations.clone())
+                if code == terminal.KEY_ESCAPE || code == 113u32 {
+                    s.screen = "console"
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_UP || code == 107u32 {
+                    if s.cursor > 0u64 { s.cursor -= 1u64 }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_DOWN || code == 106u32 {
+                    if s.cursor + 1u64 < merged.len() { s.cursor += 1u64 }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_ENTER {
+                    match s.snap.clone() {
+                        Option.Some(sn0) => {
+                            if s.cursor < merged.len() {
+                                let st: StationObs = merged[s.cursor].clone()
+                                let pin2: wxnow.core.Pin = sn0.pin.clone()
+                                pin2.locked_station = Option.Some(st.id.clone())
+                                s.loading = true
+                                s.screen = "console"
+                                s.scroll = 0i64
+                                let _sent: Result<(), std.sync.SendError<Req>> = std.sync.Sink.send(req_sink, Req.FetchPin { pin: pin2, cfg: s.cfg.clone(), offline: s.cfg.offline })
+                            }
+                        }
+                        Option.None => {}
+                    }
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+            if screen == "radar" {
+                if code == terminal.KEY_ESCAPE || code == 113u32 {
+                    s.screen = "console"
+                    s.radar_playing = false
+                    return tui.Action.Redraw
+                }
+                if code == 32u32 {
+                    s.radar_playing = !s.radar_playing
+                    if s.radar_playing {
+                        s.radar_idx = -1i64
+                        s.radar_started_ms = now_ms()
+                    }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_RIGHT || code == 106u32 {
+                    let cur: u64 = radar_current_idx(s.clone())
+                    s.radar_idx = (cur + 1u64).to_i64()
+                    s.radar_playing = false
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_LEFT || code == 107u32 {
+                    let cur2: u64 = radar_current_idx(s.clone())
+                    s.radar_idx = if cur2 == 0u64 { 0i64 } else { (cur2 - 1u64).to_i64() }
+                    s.radar_playing = false
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_HOME {
+                    s.radar_idx = 0i64
+                    s.radar_playing = false
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_END {
+                    s.radar_idx = 1000000i64
+                    s.radar_playing = false
+                    return tui.Action.Redraw
+                }
+                if code == 108u32 {
+                    s.radar_loop = !s.radar_loop
+                    return tui.Action.Redraw
+                }
+                if code == 102u32 {
+                    s.radar_big = !s.radar_big
+                    return tui.Action.Redraw
+                }
+                if code >= 49u32 && code <= 53u32 {
+                    let speeds: [i64] = [100i64, 300i64, 500i64, 800i64, 1200i64]
+                    s.radar_speed_ms = speeds[(code - 49u32).to_u64()]
+                    s.radar_idx = -1i64
+                    s.radar_started_ms = now_ms()
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+            if screen == "mosaic" {
+                if code == terminal.KEY_ESCAPE || code == 113u32 || code == 119u32 {
+                    s.screen = "console"
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_UP || code == 107u32 {
+                    if s.cursor > 0u64 { s.cursor -= 1u64 }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_DOWN || code == 106u32 {
+                    let want: Vec<str> = mosaic_queries(s.clone())
+                    if s.cursor + 1u64 < want.len() { s.cursor += 1u64 }
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_ENTER {
+                    let want2: Vec<str> = mosaic_queries(s.clone())
+                    if s.cursor < want2.len() {
+                        let q: str = want2[s.cursor].clone()
+                        goto_query(mut s, q, req_sink)
+                    }
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+            // back/explain/help/alerts sub-screens: esc/q return
+            if screen != "console" && screen != "matrix" {
+                if code == terminal.KEY_ESCAPE || code == 113u32 {
+                    s.screen = s.back_screen.clone()
+                    s.scroll = 0i64
+                    return tui.Action.Redraw
+                }
+            }
+            if screen == "matrix" {
+                if code == terminal.KEY_ESCAPE || code == 113u32 {
+                    s.screen = "console"
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_LEFT {
+                    s.explain_field = cycle_field(s.clone(), -1i64)
+                    return tui.Action.Redraw
+                }
+                if code == terminal.KEY_RIGHT {
+                    s.explain_field = cycle_field(s.clone(), 1i64)
+                    return tui.Action.Redraw
+                }
+                if code == 109u32 {
+                    s.show_raw = !s.show_raw
+                    return tui.Action.Redraw
+                }
+                if code == 101u32 || code == terminal.KEY_ENTER {
+                    s.back_screen = "matrix"
+                    s.screen = "explain"
+                    s.scroll = 0i64
+                    return tui.Action.Redraw
+                }
+                // fall through to global keys (r, /, etc.)
+            }
+            // ---- global console keys ----
+            if code == 113u32 {
+                return tui.Action.Quit
+            }
+            if code == 47u32 {
+                s.back_screen = screen.clone()
+                s.screen = "search"
+                s.input = ""
+                s.recent_idx = -1i64
+                s.scroll = 0i64
+                return tui.Action.Redraw
+            }
+            if code == 114u32 {
+                s.loading = true
+                let station_lock: Option<str> = match s.snap.clone() {
+                    Option.Some(sn) => sn.pin.locked_station.clone(),
+                    Option.None => Option.None,
+                }
+                let q_opt: Option<str> = if s.query.is_empty() { Option.None } else { Option.Some(s.query.clone()) }
+                let _sent: Result<(), std.sync.SendError<Req>> = std.sync.Sink.send(req_sink, Req.FetchMain { query: q_opt, station: station_lock, cfg: s.cfg.clone(), offline: s.cfg.offline })
+                return tui.Action.Redraw
+            }
+            if code == 115u32 {
+                match s.snap.clone() {
+                    Option.Some(sn0) => {
+                        let ids: Vec<str> = wxnow.fetch.primary_candidate_ids(sn0.observations.clone(), sn0.pin.clone())
+                        if !ids.is_empty() {
+                            let cur: str = sn0.primary_id.clone() ?? ids[0u64].clone()
+                            let next_id: str = ids[0u64].clone()
+                            let ii: u64 = 0u64
+                            while ii < ids.len() {
+                                if ids[ii] == cur {
+                                    next_id = ids[(ii + 1u64) % ids.len()].clone()
+                                }
+                                ii += 1u64
+                            }
+                            let sn: wxnow.core.Snapshot = sn0.clone()
+                            sn.primary_id = Option.Some(next_id.clone())
+                            s.snap = Option.Some(sn)
+                            s.cfg.primary = next_id.clone()
+                            s.status = "primary: ${next_id}".clone()
+                        }
+                    }
+                    Option.None => {}
+                }
+                return tui.Action.Redraw
+            }
+            if code == 117u32 {
+                s.cfg.units = wxnow.core.Units.next_units(s.cfg.units)
+                s.status = "units: ${wxnow.core.Units.name(s.cfg.units)}".clone()
+                return tui.Action.Redraw
+            }
+            if code == 80u32 {
+                let names: [str] = ["default", "aviation", "marine", "fire", "running"]
+                let next_preset: str = "default"
+                let ni: u64 = 0u64
+                while ni < names.len() {
+                    if names[ni] == s.cfg.preset {
+                        next_preset = names[(ni + 1u64) % names.len()].clone()
+                    }
+                    ni += 1u64
+                }
+                s.cfg.preset = next_preset.clone()
+                wxnow.fetch.save_config(s.cfg.clone())
+                match s.snap.clone() {
+                    Option.Some(sn0) => {
+                        let sn: wxnow.core.Snapshot = sn0.clone()
+                        sn.preset = next_preset.clone()
+                        s.snap = Option.Some(sn)
+                    }
+                    Option.None => {}
+                }
+                s.status = "preset: ${next_preset}".clone()
+                return tui.Action.Redraw
+            }
+            if code == 82u32 {
+                match s.snap.clone() {
+                    Option.Some(sn) => {
+                        match sn.radar.clone() {
+                            Option.Some(r) => {
+                                if r.frames.is_empty() {
+                                    s.status = "no radar frames available"
+                                } else {
+                                    s.back_screen = "console"
+                                    s.screen = "radar"
+                                    s.radar_playing = !s.cfg.reduced_motion
+                                    s.radar_idx = -1i64
+                                    s.radar_started_ms = now_ms()
+                                    s.scroll = 0i64
+                                }
+                            }
+                            Option.None => { s.status = "no radar data available" }
+                        }
+                    }
+                    Option.None => { s.status = "no radar data available" }
+                }
+                return tui.Action.Redraw
+            }
+            if code == 112u32 {
+                let q: str = if !s.query.is_empty() { s.query.clone() } else {
+                    match s.snap.clone() {
+                        Option.Some(sn) => sn.pin.query.clone(),
+                        Option.None => "",
+                    }
+                }
+                if !q.is_empty() {
+                    if !s.cfg.favorites.contains(q.clone()) {
+                        s.cfg.favorites.push(q.clone())
+                        match s.cfg.default_location.clone() {
+                            Option.None => { s.cfg.default_location = Option.Some(q.clone()) }
+                            Option.Some(_) => {}
+                        }
+                        wxnow.fetch.save_config(s.cfg.clone())
+                        s.status = "pinned ${q} (${s.cfg.favorites.len()})".clone()
+                    } else {
+                        s.cursor = 0u64
+                        s.screen = "pins"
+                        s.scroll = 0i64
+                    }
+                }
+                return tui.Action.Redraw
+            }
+            if code == 111u32 {
+                s.cursor = 0u64
+                s.screen = "pins"
+                s.scroll = 0i64
+                return tui.Action.Redraw
+            }
+            if code == 119u32 {
+                s.screen = "mosaic"
+                s.cursor = 0u64
+                s.scroll = 0i64
+                s.mosaic = []
+                let want: Vec<str> = mosaic_queries(s.clone())
+                let _sent: Result<(), std.sync.SendError<Req>> = std.sync.Sink.send(req_sink, Req.FetchMosaic { queries: want.clone(), cfg: s.cfg.clone(), offline: s.cfg.offline, light: true })
+                return tui.Action.Redraw
+            }
+            if code == 120u32 {
+                match s.snap.clone() {
+                    Option.Some(sn) => {
+                        s.stations = stations_from_snapshot(sn.clone())
+                        s.cursor = 0u64
+                        s.screen = "stations"
+                        s.scroll = 0i64
+                        let _sent: Result<(), std.sync.SendError<Req>> = std.sync.Sink.send(req_sink, Req.FetchStations { pin: sn.pin.clone(), cfg: s.cfg.clone(), offline: s.cfg.offline })
+                    }
+                    Option.None => {}
+                }
+                return tui.Action.Redraw
+            }
+            if code == 109u32 {
+                s.show_raw = !s.show_raw
+                return tui.Action.Redraw
+            }
+            if code == 97u32 {
+                s.back_screen = screen.clone()
+                s.screen = "alerts"
+                s.scroll = 0i64
+                return tui.Action.Redraw
+            }
+            if code == 101u32 {
+                s.back_screen = screen.clone()
+                s.screen = "explain"
+                s.scroll = 0i64
+                return tui.Action.Redraw
+            }
+            if code == 99u32 {
+                match s.snap.clone() {
+                    Option.Some(sn) => {
+                        let summary: str = copy_summary(sn.clone(), s.cfg.units)
+                        let seq: str = terminal.clip_seq(summary.clone())
+                        let wrote: bool = try { std.sys.Stdio.write_out(seq.clone())?; true } catch { _ => false }
+                        s.status = if wrote { "copied summary" } else { "copy failed" }
+                    }
+                    Option.None => {}
+                }
+                return tui.Action.Redraw
+            }
+            if code == 63u32 {
+                s.back_screen = screen.clone()
+                s.screen = "help"
+                s.scroll = 0i64
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_ENTER && screen == "console" {
+                s.screen = "matrix"
+                s.scroll = 0i64
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_TAB {
+                let delta: i64 = if shift { -1i64 } else { 1i64 }
+                if screen == "matrix" {
+                    s.explain_field = cycle_field(s.clone(), delta)
+                    s.status = "field: ${s.explain_field}".clone()
+                } else {
+                    cycle_pane(mut s, delta)
+                }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_RIGHT && screen == "console" {
+                cycle_pane(mut s, 1i64)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_LEFT && screen == "console" {
+                cycle_pane(mut s, -1i64)
+                return tui.Action.Redraw
+            }
+            if code >= 49u32 && code <= 57u32 {
+                let fav_idx: u64 = (code - 49u32).to_u64()
+                if fav_idx < s.cfg.favorites.len() {
+                    let q: str = s.cfg.favorites[fav_idx].clone()
+                    goto_query(mut s, q, req_sink)
+                }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_UP {
+                if s.scroll > 0i64 { s.scroll -= 1i64 }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_DOWN {
+                s.scroll += 1i64
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_UP {
+                s.scroll -= (s.rows.to_i64() - 2i64)
+                if s.scroll < 0i64 { s.scroll = 0i64 }
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                s.scroll += (s.rows.to_i64() - 2i64)
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_HOME {
+                s.scroll = 0i64
+                return tui.Action.Redraw
+            }
+            if code == terminal.KEY_END {
+                s.scroll = 1000000i64
+                return tui.Action.Redraw
+            }
+            tui.Action.None
+        }
+        _ => tui.Action.None,
+    }
+}
+
+pub fn run_tui(cfg: wxnow.fetch.Config, station: Option<str>, query: Option<str>, sys_offset: i64) -> u8 needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.ExitCleanup } {
+    let ws: Option<std.sys.Winsize> = try { Option.Some(std.os.term_winsize(1)?) } catch { _ => Option.None }
+    let (cols, rows): (u16, u16) = match ws {
+        Option.Some(w) => (if w.cols == 0u16 { 80u16 } else { w.cols }, if w.rows == 0u16 { 24u16 } else { w.rows }),
+        Option.None => (80u16, 24u16),
+    }
+    let theme_mode: ui.tokens.Theme = if cfg.pal_light { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let caps_color: terminal.ColorDepth = if cfg.use_color { terminal.ColorDepth.Truecolor } else { terminal.ColorDepth.Mono }
+    let caps: terminal.Caps = terminal.Caps { color: caps_color, glyphs: terminal.Glyphs.Octant, glyph_override: false }
+    let run_cfg: tui.RunConfig = tui.RunConfig { title: "wxnow", tick_ms: 200u64, mouse: false }
+    let rt: tui.Runtime<Msg> = tui.Runtime.new<Msg>(cols, rows, theme_mode, caps, run_cfg)
+    let msg_ch: std.sync.Channel<Msg> = std.sync.Channel.new<Msg>(0u64)
+    let msg_sink: std.sync.Sink<Msg> = msg_ch.sink()
+    let req_ch: std.sync.Channel<Req> = std.sync.Channel.new<Req>(0u64)
+    let req_sink: std.sync.Sink<Req> = req_ch.sink()
+    let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+    let waker: terminal.Waker = wch.waker()
+    let recents: Vec<str> = load_recents(cfg.clone())
+    let state: App = App {
+        cfg: cfg.clone(),
+        query: match query.clone() {
+            Option.Some(q) => q.clone(),
+            Option.None => match station.clone() {
+                Option.Some(sq) => sq.clone(),
+                Option.None => "",
+            },
+        },
+        loading: true,
+        show_raw: cfg.show_raw,
+        sys_offset: sys_offset,
+        recents: recents.clone(),
+        cols: cols.to_u64(),
+        rows: rows.to_u64(),
+    }
+    let init_req: Req = Req.FetchMain { query: query.clone(), station: station.clone(), cfg: cfg.clone(), offline: cfg.offline }
+    let code: i32 = scope {
+        let tok: std.tasks.CancelToken = std.tasks.scope_token()
+        let worker = fork { worker_loop(req_ch, msg_sink, waker) }
+        let _sent0: Result<(), std.sync.SendError<Req>> = std.sync.Sink.send(req_sink, init_req)
+        maybe_prefetch(state.clone(), req_sink)
+        let c: i32 = tui.run(mut rt, mut state, tui.RunConfig { title: "wxnow", tick_ms: 200u64, mouse: false }, wch, msg_ch, { mut s2, mut v2 => draw_app(mut s2, mut v2) }, { mut s2, move m2 => on_msg(mut s2, move m2, req_sink) }, { mut s3, ev, rx => handle_key(mut s3, ev, req_sink) })
+        tok.cancel()
+        std.sync.Channel.close(req_ch)
+        std.sync.Sink.close(req_sink)
+        std.sync.Sink.release(move req_sink)
+        let _joined: () = std.tasks.Task.join_ok(move worker)
+        let _leftovers: Vec<Msg> = std.sync.Channel.into_vec(move msg_ch)
+        std.sync.Sink.release(move msg_sink)
+        let _left_reqs: Vec<Req> = std.sync.Channel.into_vec(move req_ch)
+        c
+    }
+    terminal.WakeChannel.close(move wch)
+    if code < 0i32 { 1u8 } else { code.to_u8() }
+}
+
+test "stations from snapshot and rows" {
+    let pin: wxnow.core.Pin = wxnow.core.Pin { query: "KTUL", name: "KTUL", lat: 36.1984, lon: -95.8881, resolver: "icao" }
+    let snap: wxnow.core.Snapshot = wxnow.core.Snapshot {
+        pin: pin.clone(),
+        observations: [wxnow.core.Observation {
+            source_id: "metar",
+            kind: "observation",
+            temperature_c: Option.Some(20.0),
+            distance_km: Option.Some(0.0),
+            station: Option.Some(wxnow.core.Station { id: "KTUL", name: "Tulsa Intl", lat: 36.1984, lon: -95.8881, kind: "asos", official: true }),
+        }],
+    }
+    let from_snap: Vec<StationObs> = stations_from_snapshot(snap.clone())
+    assert from_snap.len() == 1u64
+    assert from_snap[0u64].id == "KTUL"
+    let rows: Vec<std.json.Value> = [std.json.Value.parse("{\"icaoId\":\"KRVS\",\"name\":\"Riverside\",\"lat\":36.11,\"lon\":-95.98,\"temp\":19.0,\"obsTime\":1797989000}")?]
+    let from_rows: Vec<StationObs> = stations_from_rows(rows.clone(), pin.clone())
+    assert from_rows.len() == 1u64
+    assert from_rows[0u64].too_far == false
+    let merged: Vec<StationObs> = stations_merged(Option.Some(snap.clone()), from_rows.clone())
+    assert merged.len() == 2u64
+    assert merged[0u64].id == "KTUL"
+}
+
+test "explain temperature and wind" {
+    let snap: wxnow.core.Snapshot = wxnow.core.Snapshot {
+        pin: wxnow.core.Pin { query: "KTUL", lat: 36.2, lon: -95.9 },
+        primary_id: Option.Some("metar"),
+        observations: [wxnow.core.Observation { source_id: "metar", source_label: "METAR KTUL", kind: "observation", temperature_c: Option.Some(20.0), wind_mps: Option.Some(5.0), wind_dir_deg: Option.Some(220.0) }],
+    }
+    let (title, body): (str, str) = explain_field("temperature", snap.clone(), wxnow.core.Units.Metric)
+    assert title.contains("20.0°C")
+    assert body.contains("not tomorrow")
+    let (wtitle, _wbody): (str, str) = explain_field("wind", snap.clone(), wxnow.core.Units.Metric)
+    assert wtitle.contains("Beaufort")
+    let (etitle, ebody): (str, str) = explain_field("temperature", wxnow.core.Snapshot {}, wxnow.core.Units.Metric)
+    assert etitle == "No observation."
+}
+
+test "screen lines console matrix search" {
+    let snap: wxnow.core.Snapshot = wxnow.core.Snapshot {
+        pin: wxnow.core.Pin { query: "KTUL", name: "KTUL · Tulsa", lat: 36.1984, lon: -95.8881, resolver: "icao" },
+        fetched_at: 1750000000i64,
+        primary_id: Option.Some("metar"),
+        observations: [wxnow.core.Observation { source_id: "metar", source_label: "METAR KTUL", kind: "observation", kind_label: "ASOS", temperature_c: Option.Some(20.0), fetched_at: 1750000000i64 }],
+    }
+    let app: App = App { snap: Option.Some(snap.clone()), query: "KTUL" }
+    let console_lines: Vec<str> = screen_lines(app, 100u64, 40u64)
+    assert !console_lines.is_empty()
+    assert console_lines[0u64].contains("wxnow")
+    let app_m: App = App { snap: Option.Some(snap.clone()), query: "KTUL", screen: "matrix" }
+    let mlines: Vec<str> = screen_lines(app_m, 100u64, 40u64)
+    let joined: str = ""
+    for l in mlines.clone() { joined.push(l.clone()) }
+    assert joined.contains("source matrix")
+    assert joined.contains("METAR KTUL")
+    let app_s: App = App { screen: "search", input: "KT" }
+    let slines: Vec<str> = screen_lines(app_s, 80u64, 24u64)
+    assert slines[2u64].contains("KT")
+}

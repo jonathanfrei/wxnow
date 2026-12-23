@@ -1,0 +1,1200 @@
+namespace wxnow.fetch
+
+// Sources ported after the core five: AWC SIGMET/G-AIRMET hazards, NOAA
+// CO-OPS tides, NDBC buoy/C-MAN, EPA AirNow, Xweather lightning, and the
+// RainViewer radar snapshot (PNG tile decode via std.compress inflate).
+// Mirrors src/wxnow/sources/{sigmet,tides,buoy,airnow,lightning,radar}.py.
+
+fn sig_time(v: std.json.Value) -> Option<i64> {
+    match v.as_f64() {
+        Option.Some(f) => Option.Some(f.to_i64()),
+        Option.None => {
+            match v.as_str() {
+                Option.Some(s) => parse_epoch_rfc(s),
+                Option.None => Option.None,
+            }
+        }
+    }
+}
+
+pub fn hazards_from_rows(rows: Vec<std.json.Value>, pin: wxnow.core.Pin, gairmet: bool, now: i64) -> Vec<wxnow.core.Alert> {
+    let out: Vec<wxnow.core.Alert> = []
+    for row in rows.clone() {
+        if gairmet {
+            let fh: i64 = match jf(row.clone(), "forecastHour") {
+                Option.Some(f) => f.to_i64(),
+                Option.None => 0i64,
+            }
+            if fh != 0i64 { continue }
+        }
+        let ring: Vec<(f64, f64)> = []
+        match jget(row.clone(), "coords") {
+            Option.Some(coords) => {
+                if coords.is_array() {
+                    let i: u64 = 0u64
+                    while i < coords.len() {
+                        match jat(coords.clone(), i) {
+                            Option.Some(pt) => {
+                                match (jf(pt.clone(), "lat"), jf(pt.clone(), "lon")) {
+                                    (Option.Some(la), Option.Some(lo)) => { ring.push((lo, la)) }
+                                    _ => {}
+                                }
+                            }
+                            Option.None => {}
+                        }
+                        i += 1u64
+                    }
+                }
+            }
+            Option.None => {}
+        }
+        let contains: Option<bool> = if ring.len() >= 3u64 {
+            Option.Some(wxnow.core.point_in_ring(pin.lat, pin.lon, ring.clone()))
+        } else { Option.None }
+        if contains is Option.Some(false) { continue }
+        let kind: str = if gairmet { "G-AIRMET" } else { js(row.clone(), "airSigmetType") ?? "SIGMET" }
+        let hazard: str = js(row.clone(), "hazard") ?? "aviation hazard"
+        let onset: Option<i64> = match jget(row.clone(), if gairmet { "issueTime" } else { "validTimeFrom" }) {
+            Option.Some(v) => sig_time(v.clone()),
+            Option.None => Option.None,
+        }
+        let ends: Option<i64> = match jget(row.clone(), if gairmet { "expireTime" } else { "validTimeTo" }) {
+            Option.Some(v) => sig_time(v.clone()),
+            Option.None => Option.None,
+        }
+        match ends {
+            Option.Some(e) => {
+                if e < now { continue }
+            }
+            Option.None => {}
+        }
+        let ident: str = js(row.clone(), "tag") ?? js(row.clone(), "seriesId") ?? "${kind}-${hazard}"
+        let severity: str = js(row.clone(), "severity") ?? "unknown"
+        let description: str = js(row.clone(), "rawAirSigmet") ?? js(row.clone(), "due_to") ?? hazard.clone()
+        out.push(wxnow.core.Alert {
+            id: ident.clone(),
+            event: "${kind} ${hazard}",
+            headline: "${kind} ${hazard} in effect at this pin",
+            severity: severity.clone(),
+            urgency: "immediate",
+            description: description.clone(),
+            onset: onset,
+            ends: ends,
+            source: "awc",
+            color: alert_color(severity.clone(), hazard.clone()),
+            contains_pin: contains,
+        })
+    }
+    out
+}
+
+fn sigmet_rows(url: str, ttl: i64, pin: wxnow.core.Pin, cfg: Config, now: i64, gairmet: bool) -> Result<(Vec<wxnow.core.Alert>, bool), str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let stale_out: bool = false
+    match get_json(url.clone(), ttl, cfg, mut stale_out) {
+        Result.Err(e) => Result.Err(e),
+        Result.Ok(Option.None) => Result.Ok(([], stale_out)),
+        Result.Ok(Option.Some(body)) => {
+            if body.is_array() {
+                let rows_v: Vec<std.json.Value> = []
+                let ri: u64 = 0u64
+                while ri < body.len() {
+                    match jat(body.clone(), ri) {
+                        Option.Some(rv) => { rows_v.push(rv.clone()) }
+                        Option.None => {}
+                    }
+                    ri += 1u64
+                }
+                Result.Ok((hazards_from_rows(rows_v.clone(), pin.clone(), gairmet, now), stale_out))
+            } else {
+                Result.Ok(([], stale_out))
+            }
+        }
+    }
+}
+
+pub fn fetch_sigmet(pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<Vec<wxnow.core.Alert>>, str> needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (sig_r, gair_r) = all {
+        sigmet_rows("https://aviationweather.gov/api/data/airsigmet?format=json", 60i64, pin.clone(), cfg.clone(), now, false),
+        sigmet_rows("https://aviationweather.gov/api/data/gairmet?format=json", 300i64, pin.clone(), cfg.clone(), now, true)
+    }
+    match sig_r {
+        Result.Err(e) => { return Result.Err(e) }
+        Result.Ok(sig_pair) => {
+            match gair_r {
+                Result.Err(e2) => { return Result.Err(e2) }
+                Result.Ok(gair_pair) => {
+                    let sig_list: Vec<wxnow.core.Alert> = sig_pair.0
+                    let gair_list: Vec<wxnow.core.Alert> = gair_pair.0
+                    let all_rows: Vec<wxnow.core.Alert> = []
+                    for a in sig_list.clone() { all_rows.push(a.clone()) }
+                    for a in gair_list.clone() { all_rows.push(a.clone()) }
+                    Result.Ok(Option.Some(all_rows))
+                }
+            }
+        }
+    }
+}
+
+// ---- NOAA CO-OPS tides ----
+
+pub const TIDE_NEAR_KM: f64 = 50.0
+
+pub fn parse_tide_time(s: str) -> Option<i64> {
+    let t: str = s.trim().clone()
+    if t.contains(" ") && !t.contains("T") {
+        parse_epoch_naive(t.replace(" ", "T"))
+    } else {
+        parse_epoch_naive(t.clone())
+    }
+}
+
+pub fn nearest_tide_station(stations: Vec<std.json.Value>, pin: wxnow.core.Pin) -> Option<(std.json.Value, f64)> {
+    let best: Option<std.json.Value> = Option.None
+    let best_d: f64 = TIDE_NEAR_KM
+    for st in stations.clone() {
+        if !st.is_object() { continue }
+        let typ: str = std.text.lower(js(st.clone(), "type") ?? js(st.clone(), "kind") ?? "")
+        if typ == "c" || typ == "current" || typ == "currents" || typ == "met" || typ == "winds" { continue }
+        let slat: Option<f64> = jf_str_num(st.clone(), "lat")
+        let slon: Option<f64> = match jf_str_num(st.clone(), "lng") {
+            Option.Some(v) => Option.Some(v),
+            Option.None => jf_str_num(st.clone(), "lon"),
+        }
+        match (slat, slon) {
+            (Option.Some(la), Option.Some(lo)) => {
+                let d: f64 = wxnow.core.haversine_km(pin.lat, pin.lon, la, lo)
+                if d < best_d {
+                    best_d = d
+                    best = Option.Some(st.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    match best.clone() {
+        Option.Some(b) => Option.Some((b.clone(), best_d)),
+        Option.None => Option.None,
+    }
+}
+
+fn tide_station_rows(body: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let arr: Option<std.json.Value> = match jget(body.clone(), "stations") {
+        Option.Some(a) => Option.Some(a.clone()),
+        Option.None => jget(body.clone(), "stationList"),
+    }
+    match arr {
+        Option.Some(a) => {
+            if a.is_array() {
+                let i: u64 = 0u64
+                while i < a.len() {
+                    match jat(a.clone(), i) {
+                        Option.Some(row) => { out.push(row.clone()) }
+                        Option.None => {}
+                    }
+                    i += 1u64
+                }
+            }
+            out
+        }
+        Option.None => out,
+    }
+}
+
+fn tide_first_data(hit: JsonHit) -> Option<std.json.Value> {
+    match hit.value.clone() {
+        Option.Some(body) => {
+            match jget(body.clone(), "data") {
+                Option.Some(arr) => {
+                    if arr.is_array() && arr.len() > 0u64 {
+                        jat(arr.clone(), 0u64)
+                    } else {
+                        Option.None
+                    }
+                }
+                Option.None => Option.None,
+            }
+        }
+        Option.None => Option.None,
+    }
+}
+
+pub fn fetch_tides(pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.TideSnap>, str> needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let urls: Vec<str> = [
+        "https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi/lat/${fmt4(pin.lat)}/lng/${fmt4(pin.lon)}/radius/50/stations.json?type=waterlevels".clone(),
+        "https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi/stations.json?type=waterlevels&lat=${fmt4(pin.lat)}&lon=${fmt4(pin.lon)}&radius=50".clone(),
+        "https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi/lat/${fmt4(pin.lat)}/lng/${fmt4(pin.lon)}/radius/50/stations.json".clone(),
+    ]
+    let stations: Vec<std.json.Value> = []
+    let _stale: bool = false
+    for url in urls {
+        match get_json(url.clone(), 86400i64, cfg.clone(), mut _stale) {
+            Result.Ok(Option.Some(body)) => {
+                let rows: Vec<std.json.Value> = tide_station_rows(body.clone())
+                if !rows.is_empty() {
+                    stations = rows.clone()
+                    break
+                }
+            }
+            _ => {}
+        }
+    }
+    let picked: Option<(std.json.Value, f64)> = match nearest_tide_station(stations.clone(), pin.clone()) {
+        Option.Some(p) => Option.Some(p.clone()),
+        Option.None => {
+            match get_json("https://api.tidesandcurrents.noaa.gov/mdapi/prod/webapi/stations.json?type=waterlevels", 86400i64, cfg.clone(), mut _stale) {
+                Result.Ok(Option.Some(cat_body)) => nearest_tide_station(tide_station_rows(cat_body.clone()), pin.clone()),
+                _ => Option.None,
+            }
+        }
+    }
+    let (best, best_d): (std.json.Value, f64) = match picked.clone() {
+        Option.Some(p) => p,
+        Option.None => { return Result.Ok(Option.None) }
+    }
+    let sid: str = js(best.clone(), "id") ?? js(best.clone(), "stationId") ?? ""
+    if sid.is_empty() { return Result.Ok(Option.None) }
+    let name: str = js(best.clone(), "name") ?? sid.clone()
+    let (lvl_hit, tmp_hit, pred_hit) = all {
+        match get_json_hit("https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?date=latest&station=${sid}&product=water_level&datum=MLLW&units=metric&time_zone=gmt&format=json&application=wxnow".clone(), 180i64, cfg.clone()) {
+            Result.Ok(h) => h,
+            Result.Err(_) => JsonHit {},
+        },
+        match get_json_hit("https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?date=latest&station=${sid}&product=water_temperature&datum=MLLW&units=metric&time_zone=gmt&format=json&application=wxnow".clone(), 300i64, cfg.clone()) {
+            Result.Ok(h) => h,
+            Result.Err(_) => JsonHit {},
+        },
+        match get_json_hit("https://api.tidesandcurrents.noaa.gov/api/prod/datagetter?date=today&station=${sid}&product=predictions&datum=MLLW&interval=hilo&units=metric&time_zone=gmt&format=json&application=wxnow".clone(), 3600i64, cfg.clone()) {
+            Result.Ok(h) => h,
+            Result.Err(_) => JsonHit {},
+        }
+    }
+    let water_level: Option<f64> = match tide_first_data(lvl_hit.clone()) {
+        Option.Some(row) => jf_str_num(row.clone(), "v"),
+        Option.None => Option.None,
+    }
+    let observed: Option<i64> = match tide_first_data(lvl_hit.clone()) {
+        Option.Some(row) => match js(row.clone(), "t") {
+            Option.Some(t) => parse_tide_time(t.clone()),
+            Option.None => Option.None,
+        },
+        Option.None => Option.None,
+    }
+    let water_temp: Option<f64> = match tide_first_data(tmp_hit.clone()) {
+        Option.Some(row) => jf_str_num(row.clone(), "v"),
+        Option.None => Option.None,
+    }
+    let next_event: Option<str> = Option.None
+    let next_at: Option<i64> = Option.None
+    match pred_hit.value.clone() {
+        Option.Some(body) => {
+            match jget(body.clone(), "predictions") {
+                Option.Some(arr) => {
+                    if arr.is_array() {
+                        let i: u64 = 0u64
+                        while i < arr.len() {
+                            match jat(arr.clone(), i) {
+                                Option.Some(row) => {
+                                    let t_s: str = js(row.clone(), "t") ?? ""
+                                    let typ: str = std.text.upper(js(row.clone(), "type") ?? "")
+                                    let at: Option<i64> = if t_s.is_empty() { Option.None } else { parse_tide_time(t_s.clone()) }
+                                    match at {
+                                        Option.Some(atv) => {
+                                            if atv >= now {
+                                                let label: str = if typ.starts_with("H") { "high" } else if typ.starts_with("L") { "low" } else if typ.is_empty() { "tide" } else { std.text.lower(typ.clone()) }
+                                                let hhmm: str = if t_s.len() >= 16u64 { slice_str(t_s.clone(), 11u64, 16u64) } else { t_s.clone() }
+                                                next_event = Option.Some("${label} ${hhmm} UTC")
+                                                next_at = Option.Some(atv)
+                                                break
+                                            }
+                                        }
+                                        Option.None => {}
+                                    }
+                                }
+                                Option.None => {}
+                            }
+                            i += 1u64
+                        }
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    Result.Ok(Option.Some(wxnow.core.TideSnap {
+        station_id: sid.clone(),
+        station_name: name.clone(),
+        distance_km: best_d,
+        water_level_m: water_level,
+        water_temp_c: water_temp,
+        next_event: next_event,
+        next_at: next_at,
+        observed_at: observed,
+    }))
+}
+
+// ---- NDBC buoy / C-MAN ----
+
+pub fn buoy_num(tok: str) -> Option<f64> {
+    if tok.is_empty() || tok == "MM" || tok == "N/A" || tok == "-" { return Option.None }
+    let r: Option<f64> = try { Option.Some(std.num.parse_f64(tok.clone())?) } catch { _ => Option.None }
+    r
+}
+
+fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let spaced: str = s.replace("\t", " ").clone()
+    for tok in spaced.split(" ") {
+        let t: str = tok.trim().clone()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn buoy_header_map(text: str) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    for ln in text.lines() {
+        let line: str = ln.clone()
+        while line.starts_with("#") {
+            line = slice_from_str(line.clone(), 1u64)
+        }
+        if !ln.starts_with("#") { continue }
+        let toks: Vec<str> = split_ws(line.clone())
+        if toks.is_empty() { continue }
+        let is_header: bool = false
+        for t in toks.clone() {
+            if t == "STN" || t == "LAT" { is_header = true }
+        }
+        if toks[0u64].starts_with("YY") { is_header = true }
+        if is_header {
+            let idx: i64 = 0i64
+            for t in toks.clone() {
+                out.push((t.clone(), idx))
+                idx += 1i64
+            }
+            return out
+        }
+    }
+    out
+}
+
+fn buoy_by_name(toks: Vec<str>, header: Vec<(str, i64)>, name: str, fallback: u64) -> Option<f64> {
+    for (hn, idx) in header.clone() {
+        if hn == name {
+            let i: u64 = idx.to_u64()
+            if i < toks.len() { return buoy_num(toks[i].clone()) }
+            return Option.None
+        }
+    }
+    if fallback < toks.len() { buoy_num(toks[fallback].clone()) } else { Option.None }
+}
+
+fn pad2(n: i64) -> str {
+    if n >= 0i64 && n < 10i64 { "0${n}" } else { "${n}" }
+}
+
+pub fn parse_latest_obs(text: str, pin: wxnow.core.Pin, now: i64, stale: bool) -> Option<wxnow.core.Observation> {
+    let header: Vec<(str, i64)> = buoy_header_map(text.clone())
+    let best_toks: Vec<str> = []
+    let best_d: f64 = 80.0
+    for ln in text.lines() {
+        if ln.trim().is_empty() || ln.starts_with("#") { continue }
+        let toks: Vec<str> = split_ws(ln.clone())
+        if toks.len() < 7u64 { continue }
+        let lat: Option<f64> = buoy_num(toks[1u64].clone())
+        let lon: Option<f64> = buoy_num(toks[2u64].clone())
+        match (lat, lon) {
+            (Option.Some(la), Option.Some(lo)) => {
+                let d: f64 = wxnow.core.haversine_km(pin.lat, pin.lon, la, lo)
+                if d < best_d {
+                    best_d = d
+                    best_toks = toks.clone()
+                }
+            }
+            _ => {}
+        }
+    }
+    if best_toks.is_empty() { return Option.None }
+    let t: Vec<str> = best_toks.clone()
+    let stn: str = t[0u64].clone()
+    let lat: f64 = buoy_num(t[1u64].clone()) ?? 0.0
+    let lon: f64 = buoy_num(t[2u64].clone()) ?? 0.0
+    let parse_int: Option<i64> = try { Option.Some(std.num.parse_i64(t[3u64].clone())?) } catch { _ => Option.None }
+    let observed: Option<i64> = match parse_int {
+        Option.Some(yy) => {
+            let mo: i64 = try { std.num.parse_i64(t[4u64].clone())? } catch { _ => 1i64 }
+            let dy: i64 = try { std.num.parse_i64(t[5u64].clone())? } catch { _ => 1i64 }
+            let hh: i64 = try { std.num.parse_i64(t[6u64].clone())? } catch { _ => 0i64 }
+            let mi: i64 = if t.len() > 7u64 { try { std.num.parse_i64(t[7u64].clone())? } catch { _ => 0i64 } } else { 0i64 }
+            parse_epoch_rfc("${yy}-${pad2(mo)}-${pad2(dy)}T${pad2(hh)}:${pad2(mi)}:00Z")
+        }
+        Option.None => Option.None,
+    }
+    let wdir: Option<f64> = buoy_by_name(t.clone(), header.clone(), "WDIR", 8u64)
+    let wspd: Option<f64> = buoy_by_name(t.clone(), header.clone(), "WSPD", 9u64)
+    let gst: Option<f64> = buoy_by_name(t.clone(), header.clone(), "GST", 10u64)
+    let wvht: Option<f64> = buoy_by_name(t.clone(), header.clone(), "WVHT", 11u64)
+    let pres: Option<f64> = buoy_by_name(t.clone(), header.clone(), "PRES", 15u64)
+    if pres is Option.None && header.is_empty() && t.len() > 12u64 && t.len() <= 15u64 {
+        pres = buoy_num(t[12u64].clone())
+    }
+    let atmp: Option<f64> = buoy_by_name(t.clone(), header.clone(), "ATMP", 17u64)
+    let wtmp: Option<f64> = buoy_by_name(t.clone(), header.clone(), "WTMP", 18u64)
+    let brg: Option<str> = if best_d > 0.2 {
+        Option.Some(wxnow.core.compass8(Option.Some(wxnow.core.initial_bearing(pin.lat, pin.lon, lat, lon))))
+    } else { Option.None }
+    let wx_line: Option<str> = match wvht {
+        Option.Some(w) => Option.Some("waves ${fmt_f64_local(w)} m"),
+        Option.None => Option.None,
+    }
+    let flags: Vec<str> = ["buoy"]
+    if stale { flags.push("stale cache") }
+    let line_toks: Vec<str> = []
+    let li: u64 = 0u64
+    while li < t.len() && li < 12u64 {
+        line_toks.push(t[li].clone())
+        li += 1u64
+    }
+    let wt_s: str = match wtmp { Option.Some(w) => fmt_f64_local(w), Option.None => "null" }
+    let wv_s: str = match wvht { Option.Some(w) => fmt_f64_local(w), Option.None => "null" }
+    let raw_s: str = "{\"station\":\"${json_escape_local(stn.clone())}\",\"line\":\"${json_escape_local(std.text.join(line_toks.clone(), " "))}\",\"water_temp_c\":${wt_s},\"wave_m\":${wv_s}}"
+    let raw_payload: Option<std.json.Value> = parse_json_text(raw_s.clone())
+    Option.Some(wxnow.core.Observation {
+        source_id: "buoy",
+        source_label: "Buoy ${stn}",
+        kind: "observation",
+        kind_label: "buoy / C-MAN",
+        fetched_at: now,
+        observed_at: observed,
+        station: Option.Some(wxnow.core.Station {
+            id: stn.clone(),
+            name: "NDBC ${stn}",
+            lat: lat,
+            lon: lon,
+            kind: "buoy",
+            official: true,
+            provider: Option.Some("NDBC"),
+        }),
+        temperature_c: atmp,
+        wind_mps: wspd,
+        wind_gust_mps: gst,
+        wind_dir_deg: wdir,
+        slp_hpa: pres,
+        wx_text: wx_line.clone(),
+        condition: wx_line.clone(),
+        quality_flags: flags,
+        distance_km: Option.Some(best_d),
+        bearing: brg,
+        wave_height_m: wvht,
+        water_temp_c: wtmp,
+        raw_payload: raw_payload,
+        stale: stale,
+    })
+}
+
+pub fn fetch_buoy(pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.Observation>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    match get_json_hit("https://www.ndbc.noaa.gov/data/latest_obs/latest_obs.txt", 180i64, cfg.clone()) {
+        Result.Err(e) => Result.Err(e),
+        Result.Ok(hit) => {
+            let text: str = if !hit.text.is_empty() {
+                hit.text.clone()
+            } else {
+                match hit.value.clone() {
+                    Option.Some(v) => v.as_str() ?? "",
+                    Option.None => "",
+                }
+            }
+            if text.is_empty() { return Result.Ok(Option.None) }
+            Result.Ok(parse_latest_obs(text.clone(), pin.clone(), now, hit.stale))
+        }
+    }
+}
+
+// ---- EPA AirNow ----
+
+pub fn fetch_airnow(pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.Observation>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let key: str = match cfg_key(cfg.clone(), "airnow") {
+        Option.Some(k) => k,
+        Option.None => { return Result.Ok(Option.None) }
+    }
+    let url: str = "https://www.airnowapi.org/aq/observation/latLong/current/?format=application/json&latitude=${fmt4(pin.lat)}&longitude=${fmt4(pin.lon)}&distance=80&API_KEY=${pct_encode(key.clone())}"
+    let src_stale: bool = false
+    let rows: std.json.Value = match get_json(url.clone(), 300i64, cfg.clone(), mut src_stale) {
+        Result.Err(e) => { return Result.Err(e) }
+        Result.Ok(Option.Some(b)) => b,
+        Result.Ok(Option.None) => { return Result.Ok(Option.None) }
+    }
+    if !rows.is_array() { return Result.Ok(Option.None) }
+    let best: Option<std.json.Value> = Option.None
+    let best_d: f64 = 1000000000.0
+    let i: u64 = 0u64
+    while i < rows.len() {
+        match jat(rows.clone(), i) {
+            Option.Some(row) => {
+                match jf(row.clone(), "AQI") {
+                    Option.Some(_) => {
+                        match (jf_str_num(row.clone(), "Latitude"), jf_str_num(row.clone(), "Longitude")) {
+                            (Option.Some(la), Option.Some(lo)) => {
+                                let d: f64 = wxnow.core.haversine_km(pin.lat, pin.lon, la, lo)
+                                if d < best_d {
+                                    best_d = d
+                                    best = Option.Some(row.clone())
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+        i += 1u64
+    }
+    let row: std.json.Value = match best.clone() {
+        Option.Some(b) => b,
+        Option.None => { return Result.Ok(Option.None) }
+    }
+    let (lat, lon): (f64, f64) = match (jf_str_num(row.clone(), "Latitude"), jf_str_num(row.clone(), "Longitude")) {
+        (Option.Some(la), Option.Some(lo)) => (la, lo),
+        _ => { return Result.Ok(Option.None) }
+    }
+    let distance: f64 = wxnow.core.haversine_km(pin.lat, pin.lon, lat, lon)
+    if distance > 80.0 { return Result.Ok(Option.None) }
+    let station_name: str = js(row.clone(), "ReportingArea") ?? "AirNow monitor"
+    let station_id: str = js(row.clone(), "SiteName") ?? "AIRNOW-${fmt4(lat)},${fmt4(lon)}"
+    let brg: Option<str> = if distance > 0.15 {
+        Option.Some(wxnow.core.compass8(Option.Some(wxnow.core.initial_bearing(pin.lat, pin.lon, lat, lon))))
+    } else { Option.None }
+    let category: Option<str> = match jget(row.clone(), "Category") {
+        Option.Some(cv) => match cv.as_str() {
+            Option.Some(s) => Option.Some(s),
+            Option.None => js(cv.clone(), "Name"),
+        },
+        Option.None => Option.None,
+    }
+    let flags: Vec<str> = []
+    if distance > 40.0 { flags.push("distant monitor") }
+    let mut_o: wxnow.core.Observation = wxnow.core.Observation {
+        source_id: "airnow",
+        source_label: "AirNow ${station_name}",
+        kind: "observation",
+        kind_label: "EPA official",
+        fetched_at: now,
+        observed_at: Option.Some(now),
+        station: Option.Some(wxnow.core.Station {
+            id: station_id.clone(),
+            name: station_name.clone(),
+            lat: lat,
+            lon: lon,
+            kind: "aq",
+            official: true,
+            provider: Option.Some("EPA AirNow"),
+        }),
+        aqi_us: jf(row.clone(), "AQI"),
+        aqi_category: category,
+        distance_km: Option.Some(distance),
+        bearing: brg,
+        raw_payload: Option.Some(rows.clone()),
+        quality_flags: flags,
+        stale: src_stale,
+    }
+    if src_stale { mut_o.quality_flags.push("stale cache") }
+    Result.Ok(Option.Some(mut_o))
+}
+
+// ---- Xweather lightning ----
+
+fn lightning_stamp(row: std.json.Value, ob: std.json.Value, now: i64) -> i64 {
+    let candidates: Vec<std.json.Value> = []
+    for key in ["obTimestamp", "timestamp", "dateTimeISO"] {
+        match jget(row.clone(), key) {
+            Option.Some(v) => { candidates.push(v.clone()) }
+            Option.None => {}
+        }
+    }
+    for key2 in ["timestamp", "dateTimeISO"] {
+        match jget(ob.clone(), key2) {
+            Option.Some(v) => { candidates.push(v.clone()) }
+            Option.None => {}
+        }
+    }
+    for cand in candidates.clone() {
+        match cand.as_f64() {
+            Option.Some(f) => { return f.to_i64() }
+            Option.None => {
+                match cand.as_str() {
+                    Option.Some(s) => {
+                        match parse_epoch_rfc(s.clone()) {
+                            Option.Some(e) => { return e }
+                            Option.None => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+    now
+}
+
+pub fn fetch_lightning(pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.LightningSnap>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let cred: str = match cfg_key(cfg.clone(), "lightning") {
+        Option.Some(k) => k,
+        Option.None => { return Result.Ok(Option.None) }
+    }
+    let colon: u64 = match find_ch(cred.clone(), ":") {
+        Option.Some(c) => c,
+        Option.None => { return Result.Ok(Option.None) }
+    }
+    let client_id: str = slice_str(cred.clone(), 0u64, colon)
+    let secret: str = slice_from_str(cred.clone(), colon + 1u64)
+    let url: str = "https://data.api.xweather.com/lightning/closest?p=${fmt4(pin.lat)},${fmt4(pin.lon)}&radius=40km&limit=1000&filter=all&client_id=${pct_encode(client_id.clone())}&client_secret=${pct_encode(secret.clone())}"
+    let _stale: bool = false
+    let body: std.json.Value = match get_json(url.clone(), 60i64, cfg.clone(), mut _stale) {
+        Result.Err(e) => { return Result.Err(e) }
+        Result.Ok(Option.Some(b)) => b,
+        Result.Ok(Option.None) => { return Result.Ok(Option.None) }
+    }
+    let rows: std.json.Value = match jget(body.clone(), "response") {
+        Option.Some(r) => {
+            if r.is_array() { r.clone() } else { match parse_json_text("[]") { Option.Some(ev) => ev, Option.None => std.json.Value.from_i64(0) } }
+        }
+        Option.None => match parse_json_text("[]") { Option.Some(ev) => ev, Option.None => std.json.Value.from_i64(0) },
+    }
+    let count20: i64 = 0i64
+    let count40: i64 = 0i64
+    let nearest_d: f64 = 1000000000.0
+    let nearest_lat: f64 = 0.0
+    let nearest_lon: f64 = 0.0
+    let latest: i64 = -1i64
+    let i: u64 = 0u64
+    while i < rows.len() {
+        match jat(rows.clone(), i) {
+            Option.Some(row) => {
+                let ob: std.json.Value = match jget(row.clone(), "ob") {
+                    Option.Some(o) => o.clone(),
+                    Option.None => std.json.Value.from_i64(0),
+                }
+                let loc: std.json.Value = match jget(row.clone(), "loc") {
+                    Option.Some(l) => l.clone(),
+                    Option.None => {
+                        match jget(row.clone(), "location") {
+                            Option.Some(l2) => l2.clone(),
+                            Option.None => std.json.Value.from_i64(0),
+                        }
+                    }
+                }
+                let latv: Option<f64> = jf(loc.clone(), "lat")
+                let lonv: Option<f64> = match jf(loc.clone(), "long") {
+                    Option.Some(v) => Option.Some(v),
+                    Option.None => jf(loc.clone(), "lon"),
+                }
+                match (latv, lonv) {
+                    (Option.Some(la), Option.Some(lo)) => {
+                        let d: f64 = wxnow.core.haversine_km(pin.lat, pin.lon, la, lo)
+                        if d <= 20.0 { count20 += 1i64 }
+                        if d <= 40.0 { count40 += 1i64 }
+                        if d < nearest_d {
+                            nearest_d = d
+                            nearest_lat = la
+                            nearest_lon = lo
+                        }
+                        let at: i64 = lightning_stamp(row.clone(), ob.clone(), now)
+                        if at > latest { latest = at }
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        i += 1u64
+    }
+    let snap: wxnow.core.LightningSnap = wxnow.core.LightningSnap {}
+    snap.count_20km = count20
+    snap.count_40km = count40
+    if nearest_d < 999999999.0 {
+        snap.nearest_km = Option.Some(nearest_d)
+        snap.nearest_bearing = Option.Some(wxnow.core.compass8(Option.Some(wxnow.core.initial_bearing(pin.lat, pin.lon, nearest_lat, nearest_lon))))
+    }
+    if latest >= 0i64 {
+        snap.last_at = Option.Some(latest)
+        if now - latest > 120i64 { snap.stale = true }
+    }
+    Result.Ok(Option.Some(snap))
+}
+
+// ---- RainViewer radar snapshot (PNG tiles) ----
+
+pub fn tile_xy(lat: f64, lon: f64, zoom: u64) -> (u64, u64) {
+    let n_f: f64 = 1.0
+    let zi: u64 = 0u64
+    while zi < zoom {
+        n_f *= 2.0
+        zi += 1u64
+    }
+    let n: i64 = n_f.to_i64()
+    let x_f: f64 = (lon + 180.0) / 360.0 * n_f
+    let xi: i64 = if x_f < 0.0 { 0i64 } else { x_f.to_i64() }
+    if xi > n - 1i64 { xi = n - 1i64 }
+    let lat_c: f64 = lat
+    if lat_c > 85.0511 { lat_c = 85.0511 }
+    if lat_c < -85.0511 { lat_c = -85.0511 }
+    let rad: f64 = lat_c * std.f64.PI / 180.0
+    let tan_r: f64 = rad.tan()
+    let asinh_tan: f64 = (tan_r + (tan_r * tan_r + 1.0).sqrt()).ln()
+    let y_f: f64 = (1.0 - asinh_tan / std.f64.PI) / 2.0 * n_f
+    let yi: i64 = if y_f < 0.0 { 0i64 } else { y_f.to_i64() }
+    if yi > n - 1i64 { yi = n - 1i64 }
+    if yi < 0i64 { yi = 0i64 }
+    if xi < 0i64 { xi = 0i64 }
+    (xi.to_u64(), yi.to_u64())
+}
+
+fn be32_at(data: Vec<u8>, pos: u64) -> u64 {
+    ((data[pos].to_u64() << 24) | (data[pos + 1u64].to_u64() << 16) | (data[pos + 2u64].to_u64() << 8) | data[pos + 3u64].to_u64())
+}
+
+fn zeros_u8(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0u64
+    while i < n {
+        out.push(0u8)
+        i += 1u64
+    }
+    out
+}
+
+fn wrap8(v: i64) -> u8 {
+    let m: i64 = ((v % 256i64) + 256i64) % 256i64
+    m.to_u8()
+}
+
+// Minimal PNG decoder for the non-interlaced 8-bit RGB/RGBA/indexed tiles
+// RainViewer serves. Mirrors the Python decoder (CRC is not verified), but
+// only materializes the 24x6 sampled grid points instead of every pixel.
+pub fn png_grid(data: Vec<u8>) -> Option<str> {
+    if data.len() < 8u64 { return Option.None }
+    let magic: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        if data[mi] != magic[mi] { return Option.None }
+        mi += 1u64
+    }
+    let width: u64 = 0u64
+    let height: u64 = 0u64
+    let color_type: u64 = 0u64
+    let packed: Vec<u8> = []
+    let palette: Vec<(u8, u8, u8)> = []
+    let alpha: Vec<u8> = []
+    let pos: u64 = 8u64
+    while pos + 12u64 <= data.len() {
+        let size: u64 = be32_at(data.clone(), pos)
+        if pos + 8u64 + size > data.len() { return Option.None }
+        let kind0: u8 = data[pos + 4u64]
+        let kind1: u8 = data[pos + 5u64]
+        let kind2: u8 = data[pos + 6u64]
+        let kind3: u8 = data[pos + 7u64]
+        let body_at: u64 = pos + 8u64
+        if kind0 == 73u8 && kind1 == 72u8 && kind2 == 68u8 && kind3 == 82u8 {
+            if size < 13u64 { return Option.None }
+            width = data[body_at].to_u64() * 16777216u64 + data[body_at + 1u64].to_u64() * 65536u64 + data[body_at + 2u64].to_u64() * 256u64 + data[body_at + 3u64].to_u64()
+            height = data[body_at + 4u64].to_u64() * 16777216u64 + data[body_at + 5u64].to_u64() * 65536u64 + data[body_at + 6u64].to_u64() * 256u64 + data[body_at + 7u64].to_u64()
+            let depth: u8 = data[body_at + 8u64]
+            color_type = data[body_at + 9u64].to_u64()
+            let interlace: u8 = data[body_at + 12u64]
+            if depth != 8u8 || interlace != 0u8 { return Option.None }
+        } else if kind0 == 80u8 && kind1 == 76u8 && kind2 == 84u8 && kind3 == 69u8 {
+            let bi: u64 = 0u64
+            while bi + 2u64 < size {
+                palette.push((data[body_at + bi], data[body_at + bi + 1u64], data[body_at + bi + 2u64]))
+                bi += 3u64
+            }
+        } else if kind0 == 116u8 && kind1 == 82u8 && kind2 == 78u8 && kind3 == 83u8 {
+            let bi2: u64 = 0u64
+            while bi2 < size {
+                alpha.push(data[body_at + bi2])
+                bi2 += 1u64
+            }
+        } else if kind0 == 73u8 && kind1 == 68u8 && kind2 == 65u8 && kind3 == 84u8 {
+            let bi3: u64 = 0u64
+            while bi3 < size {
+                packed.push(data[body_at + bi3])
+                bi3 += 1u64
+            }
+        } else if kind0 == 73u8 && kind1 == 69u8 && kind2 == 78u8 && kind3 == 68u8 {
+            break
+        }
+        pos += 12u64 + size
+    }
+    let channels: u64 = match color_type {
+        2u64 => 3u64,
+        3u64 => 1u64,
+        6u64 => 4u64,
+        _ => { return Option.None }
+    }
+    if width == 0u64 || height == 0u64 { return Option.None }
+    let raw: Vec<u8> = try { std.compress.deflate.inflate_zlib(packed.clone(), std.compress.deflate.Options.default())? } catch { _ => { return Option.None } }
+    let columns: u64 = 24u64
+    let rows_n: u64 = 6u64
+    // sampled row -> grid row index (-1 = not sampled)
+    let sampled_row: Vec<i64> = []
+    let sri: u64 = 0u64
+    while sri < height {
+        sampled_row.push(-1i64)
+        sri += 1u64
+    }
+    let sgy: u64 = 0u64
+    while sgy < rows_n {
+        let py_f: f64 = (sgy.to_f64() + 0.5) * height.to_f64() / rows_n.to_f64()
+        let py: u64 = py_f.to_u64()
+        if py > height - 1u64 { py = height - 1u64 }
+        sampled_row[py] = sgy.to_i64()
+        sgy += 1u64
+    }
+    let shades: [str] = [" ", "·", "░", "▒", "▓", "█"]
+    let lines: Vec<str> = []
+    let sli: u64 = 0u64
+    while sli < rows_n {
+        lines.push("")
+        sli += 1u64
+    }
+    let stride: u64 = width * channels
+    let previous: Vec<u8> = zeros_u8(stride)
+    let offset: u64 = 0u64
+    let ry: u64 = 0u64
+    while ry < height {
+        if offset + 1u64 + stride > raw.len() { return Option.None }
+        let filter_type: u8 = raw[offset]
+        offset += 1u64
+        let scan: Vec<u8> = zeros_u8(stride)
+        let ci: u64 = 0u64
+        while ci < stride {
+            scan[ci] = raw[offset + ci]
+            ci += 1u64
+        }
+        offset += stride
+        let i: u64 = 0u64
+        while i < stride {
+            let left: i64 = if i >= channels { scan[i - channels].to_i64() } else { 0i64 }
+            let up: i64 = previous[i].to_i64()
+            let ul: i64 = if i >= channels { previous[i - channels].to_i64() } else { 0i64 }
+            let cur: i64 = scan[i].to_i64()
+            let add: i64 = if filter_type == 0u8 {
+                0i64
+            } else if filter_type == 1u8 {
+                left
+            } else if filter_type == 2u8 {
+                up
+            } else if filter_type == 3u8 {
+                (left + up) / 2i64
+            } else if filter_type == 4u8 {
+                let p: i64 = left + up - ul
+                let pa: i64 = abs_i64(p - left)
+                let pb: i64 = abs_i64(p - up)
+                let pc: i64 = abs_i64(p - ul)
+                if pa <= pb && pa <= pc { left } else if pb <= pc { up } else { ul }
+            } else {
+                return Option.None
+            }
+            scan[i] = wrap8(cur + add)
+            i += 1u64
+        }
+        let gy_idx: i64 = sampled_row[ry]
+        if gy_idx >= 0i64 {
+            let chars: str = ""
+            let gx: u64 = 0u64
+            while gx < columns {
+                let px_f: f64 = (gx.to_f64() + 0.5) * width.to_f64() / columns.to_f64()
+                let px: u64 = px_f.to_u64()
+                if px > width - 1u64 { px = width - 1u64 }
+                let base: u64 = px * channels
+                let (red, green, blue, opacity): (u8, u8, u8, u8) = if color_type == 6u64 {
+                    (scan[base], scan[base + 1u64], scan[base + 2u64], scan[base + 3u64])
+                } else if color_type == 2u64 {
+                    (scan[base], scan[base + 1u64], scan[base + 2u64], 255u8)
+                } else {
+                    let pidx: u64 = scan[base].to_u64()
+                    let rgb: (u8, u8, u8) = if pidx < palette.len() { palette[pidx] } else { (0u8, 0u8, 0u8) }
+                    let a: u8 = if pidx < alpha.len() { alpha[pidx] } else { 255u8 }
+                    (rgb.0, rgb.1, rgb.2, a)
+                }
+                let strength: f64 = if opacity < 24u8 {
+                    0.0
+                } else {
+                    let mx: u8 = if red >= green && red >= blue { red } else if green >= blue { green } else { blue }
+                    mx.to_f64() * opacity.to_f64() / 65025.0
+                }
+                let sidx: u64 = (strength * 6.0).to_u64()
+                if sidx > 5u64 { sidx = 5u64 }
+                chars.push(shades[sidx])
+                gx += 1u64
+            }
+            lines[gy_idx.to_u64()] = chars.clone()
+        }
+        previous = scan.clone()
+        ry += 1u64
+    }
+    Option.Some(std.text.join(lines.clone(), "\n"))
+}
+
+pub fn reflectivity_grid(data: Vec<u8>) -> Option<str> {
+    png_grid(data.clone())
+}
+
+fn radar_frame_bytes(job: (str, i64), tile: (Option<Vec<u8>>, Option<str>), now: i64) -> Option<wxnow.core.RadarFrame> {
+    let (_path, ts): (str, i64) = job
+    let (bytes_opt, grid_cached): (Option<Vec<u8>>, Option<str>) = tile
+    let grid: Option<str> = match grid_cached.clone() {
+        Option.Some(g) => Option.Some(g.clone()),
+        Option.None => {
+            match bytes_opt.clone() {
+                Option.Some(b) => reflectivity_grid(b.clone()),
+                Option.None => { return Option.None }
+            }
+        }
+    }
+    Option.Some(wxnow.core.RadarFrame {
+        at: ts,
+        age_secs: Option.Some((now - ts).to_f64()),
+        grid: grid,
+    })
+}
+
+fn radar_nws_fallback(pin: wxnow.core.Pin) -> Option<wxnow.core.RadarSnap> {
+    match pin.radar_station.clone() {
+        Option.Some(rs) => Option.Some(wxnow.core.RadarSnap {
+            source: "nws",
+            station: Option.Some(rs.clone()),
+        }),
+        Option.None => Option.None,
+    }
+}
+
+pub fn fetch_radar(pin: wxnow.core.Pin, cfg: Config, now: i64) -> Result<Option<wxnow.core.RadarSnap>, str> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let hit: JsonHit = match get_json_hit("https://api.rainviewer.com/public/weather-maps.json", 60i64, cfg.clone()) {
+        Result.Ok(h) => h,
+        Result.Err(_) => { return Result.Ok(radar_nws_fallback(pin.clone())) }
+    }
+    let body: std.json.Value = match hit.value.clone() {
+        Option.Some(b) => {
+            if !b.is_object() { return Result.Ok(radar_nws_fallback(pin.clone())) }
+            b
+        }
+        Option.None => { return Result.Ok(radar_nws_fallback(pin.clone())) }
+    }
+    let past: std.json.Value = match jget(body.clone(), "radar") {
+        Option.Some(r) => match jget(r.clone(), "past") {
+            Option.Some(p) => p.clone(),
+            Option.None => { return Result.Ok(Option.None) }
+        },
+        Option.None => { return Result.Ok(Option.None) }
+    }
+    if !past.is_array() || past.len() == 0u64 { return Result.Ok(Option.None) }
+    let host: str = match js(body.clone(), "host") {
+        Option.Some(h) => h,
+        Option.None => { return Result.Ok(Option.None) }
+    }
+    let jobs: Vec<(str, i64)> = []
+    let start: u64 = if past.len() > 12u64 { past.len() - 12u64 } else { 0u64 }
+    let ji: u64 = start
+    while ji < past.len() {
+        match jat(past.clone(), ji) {
+            Option.Some(fr) => {
+                let path: str = js(fr.clone(), "path") ?? ""
+                let ts: i64 = match jf(fr.clone(), "time") {
+                    Option.Some(t) => t.to_i64(),
+                    Option.None => 0i64,
+                }
+                if !path.is_empty() && ts > 0i64 {
+                    jobs.push((path.clone(), ts))
+                }
+            }
+            Option.None => {}
+        }
+        ji += 1u64
+    }
+    if jobs.is_empty() { return Result.Ok(Option.None) }
+    let (x, y): (u64, u64) = tile_xy(pin.lat, pin.lon, 7u64)
+    let tile_urls: Vec<str> = []
+    for (path, _ts) in jobs.clone() {
+        tile_urls.push("${host}${path}/256/7/${x}/${y}/2/1_1.png")
+    }
+    let chosen: Vec<(Option<Vec<u8>>, Option<str>)> = []
+    let stale_bytes: Vec<(Option<Vec<u8>>, Option<str>)> = []
+    let missing_urls: Vec<str> = []
+    let missing_idx: Vec<u64> = []
+    let ti: u64 = 0u64
+    while ti < tile_urls.len() {
+        let (cached_bytes, fetched_at, cached_grid): (Option<Vec<u8>>, i64, Option<str>) = cache_bytes_read(tile_urls[ti].clone(), cfg.clone())
+        stale_bytes.push((cached_bytes.clone(), cached_grid.clone()))
+        let use_cached: bool = match cached_bytes.clone() {
+            Option.Some(_) => cfg.offline || (now - fetched_at <= 600i64),
+            Option.None => false,
+        }
+        if use_cached {
+            chosen.push((cached_bytes.clone(), cached_grid.clone()))
+        } else {
+            chosen.push((Option.None, Option.None))
+            if !cfg.offline {
+                missing_urls.push(tile_urls[ti].clone())
+                missing_idx.push(ti)
+            }
+        }
+        ti += 1u64
+    }
+    if !missing_urls.is_empty() {
+        let fetched_tiles: Vec<Option<Vec<u8>>> = fetch_bytes_batch(missing_urls.clone(), cfg.clone(), "image/png", 8000u64)
+        let fi: u64 = 0u64
+        while fi < missing_idx.len() {
+            match fetched_tiles[fi].clone() {
+                Option.Some(bytes) => {
+                    let decoded_grid: Option<str> = reflectivity_grid(bytes.clone())
+                    cache_bytes_write(tile_urls[missing_idx[fi]].clone(), bytes.clone(), cfg.clone(), now, decoded_grid.clone())
+                    chosen[missing_idx[fi]] = (Option.Some(bytes.clone()), decoded_grid.clone())
+                }
+                Option.None => {}
+            }
+            fi += 1u64
+        }
+        // Stale-tile fallback (Python get_bytes parity): expired cached
+        // tiles still serve when the live fetch fails.
+        let si: u64 = 0u64
+        while si < chosen.len() {
+            match chosen[si].clone() {
+                (Option.None, Option.None) => {
+                    match stale_bytes[si].clone() {
+                        (Option.Some(sb), sgrid) => { chosen[si] = (Option.Some(sb.clone()), sgrid.clone()) }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            si += 1u64
+        }
+    }
+    let frames: Vec<wxnow.core.RadarFrame> = []
+    let ji2: u64 = 0u64
+    while ji2 < jobs.len() {
+        match radar_frame_bytes(jobs[ji2].clone(), chosen[ji2].clone(), now) {
+            Option.Some(fr) => { frames.push(fr.clone()) }
+            Option.None => {}
+        }
+        ji2 += 1u64
+    }
+    if frames.is_empty() { return Result.Ok(Option.None) }
+    let latest: wxnow.core.RadarFrame = frames[frames.len() - 1u64].clone()
+    let age: Option<f64> = latest.age_secs
+    let stale: bool = hit.stale || match age {
+        Option.Some(a) => a > 900.0,
+        Option.None => false,
+    }
+    Result.Ok(Option.Some(wxnow.core.RadarSnap {
+        source: "rainviewer",
+        station: pin.radar_station.clone(),
+        frame_at: Option.Some(latest.at),
+        age_secs: age,
+        note: "historical frames — not a forecast loop",
+        stale: stale,
+        grid: latest.grid.clone(),
+        frames: frames.clone(),
+    }))
+}
+
+// Pin UTC offset probe (Open-Meteo timezone=auto) for the card clock.
+pub fn fetch_pin_offset(pin: wxnow.core.Pin, cfg: Config) -> Option<i64> needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    let url: str = "https://api.open-meteo.com/v1/forecast?latitude=${fmt4(pin.lat)}&longitude=${fmt4(pin.lon)}&current=temperature_2m&timezone=auto"
+    match get_json_hit(url.clone(), 3600i64, cfg.clone()) {
+        Result.Ok(hit) => {
+            match hit.value.clone() {
+                Option.Some(body) => match jf(body.clone(), "utc_offset_seconds") {
+                    Option.Some(f) => Option.Some(f.to_i64()),
+                    Option.None => Option.None,
+                },
+                Option.None => Option.None,
+            }
+        }
+        Result.Err(_) => Option.None,
+    }
+}
+
+test "tile xy known coords" {
+    assert tile_xy(36.1984, -95.8881, 7u64) == (29u64, 50u64)
+    assert tile_xy(40.6399, -73.7787, 7u64) == (37u64, 48u64)
+}
+
+test "tide time parse" {
+    assert parse_tide_time("2026-12-22 14:00") == parse_epoch_rfc("2026-12-22T14:00:00Z")
+    assert parse_tide_time("2026-12-22T14:00:00Z") == parse_epoch_rfc("2026-12-22T14:00:00Z")
+}
+
+test "sigmet hazards filter" {
+    let pin: wxnow.core.Pin = wxnow.core.Pin { lat: 36.2, lon: -95.9, resolver: "coords" }
+    let now: i64 = 1797989000i64
+    let rows: Vec<std.json.Value> = []
+    rows.push(std.json.Value.parse("{\"airSigmetType\":\"SIGMET\",\"hazard\":\"Tornado\",\"severity\":\"extreme\",\"validTimeFrom\":\"2026-12-22T20:00:00Z\",\"validTimeTo\":\"2026-12-23T03:00:00Z\",\"tag\":\"S1\",\"coords\":[{\"lat\":35.0,\"lon\":-97.0},{\"lat\":35.0,\"lon\":-94.0},{\"lat\":37.0,\"lon\":-94.0},{\"lat\":37.0,\"lon\":-97.0}]}")?)
+    rows.push(std.json.Value.parse("{\"airSigmetType\":\"SIGMET\",\"hazard\":\"Icing\",\"validTimeFrom\":\"2026-12-22T20:00:00Z\",\"validTimeTo\":\"2026-12-23T03:00:00Z\",\"coords\":[{\"lat\":30.0,\"lon\":-100.0},{\"lat\":30.0,\"lon\":-99.0},{\"lat\":31.0,\"lon\":-99.0},{\"lat\":31.0,\"lon\":-100.0}]}")?)
+    rows.push(std.json.Value.parse("{\"airSigmetType\":\"SIGMET\",\"hazard\":\"Old\",\"validTimeFrom\":\"2020-01-01T00:00:00Z\",\"validTimeTo\":\"2020-01-02T00:00:00Z\",\"coords\":[{\"lat\":35.0,\"lon\":-97.0},{\"lat\":35.0,\"lon\":-94.0},{\"lat\":37.0,\"lon\":-94.0},{\"lat\":37.0,\"lon\":-97.0}]}")?)
+    let hz: Vec<wxnow.core.Alert> = hazards_from_rows(rows.clone(), pin, false, now)
+    assert hz.len() == 1u64
+    assert hz[0u64].event == "SIGMET Tornado"
+    assert hz[0u64].contains_pin == .Some(true)
+}
+
+test "buoy latest obs header mapped" {
+    let pin: wxnow.core.Pin = wxnow.core.Pin { lat: 25.0, lon: -89.0, resolver: "coords" }
+    let text: str = "#STN LAT LON YY MM DD hh WDIR WSPD GST WVHT DPD APD MWD PRES ATMP WTMP\n58 25.1 -89.1 2026 12 22 18 120 5.0 7.0 1.5 8 6 100 10138 24.5 26.5\n59 40.0 -70.0 2026 12 22 18 10 3.0 4.0 0.5 7 5 90 10200 10.0 12.0"
+    let o: wxnow.core.Observation = match parse_latest_obs(text, pin, 1797989000i64, false) {
+        Option.Some(x) => x,
+        Option.None => { assert false; wxnow.core.Observation {} }
+    }
+    assert o.source_id == "buoy"
+    assert o.temperature_c == .Some(24.5)
+    assert o.water_temp_c == .Some(26.5)
+    assert o.wave_height_m == .Some(1.5)
+    assert o.slp_hpa == .Some(10138.0)
+    assert o.wind_dir_deg == .Some(120.0)
+}
+
+test "png reflectivity grid tiny tile" {
+    // 4x1 RGBA tile, filter 0 rows: transparent, white-opaque, red-opaque, black-opaque
+    let raw: Vec<u8> = [0u8, 0u8, 0u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8]
+    let idat: Vec<u8> = std.compress.deflate.deflate_zlib(raw)
+    let png: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let ihdr: Vec<u8> = [0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 1u8, 8u8, 6u8, 0u8, 0u8, 0u8]
+    png.push(0u8)
+    png.push(0u8)
+    png.push(0u8)
+    png.push(13u8)
+    png.push(73u8)
+    png.push(72u8)
+    png.push(68u8)
+    png.push(82u8)
+    for b in ihdr { png.push(b) }
+    png.push(0u8)
+    png.push(0u8)
+    png.push(0u8)
+    png.push(0u8)
+    let sz: u64 = idat.len()
+    png.push(((sz / 16777216u64) % 256u64).to_u8())
+    png.push(((sz / 65536u64) % 256u64).to_u8())
+    png.push(((sz / 256u64) % 256u64).to_u8())
+    png.push((sz % 256u64).to_u8())
+    png.push(73u8)
+    png.push(68u8)
+    png.push(65u8)
+    png.push(84u8)
+    for b2 in idat.clone() { png.push(b2) }
+    png.push(0u8)
+    png.push(0u8)
+    png.push(0u8)
+    png.push(0u8)
+    match reflectivity_grid(png.clone()) {
+        Option.Some(grid) => {
+            let lines: Vec<str> = grid.split("\n")
+            assert lines.len() == 6u64
+        }
+        Option.None => { assert false }
+    }
+}

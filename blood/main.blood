@@ -1,0 +1,806 @@
+namespace wxnow
+
+// CLI entry point. Mirrors src/wxnow/cli.py option handling and validation.
+// Skin selection is mutually exclusive, exactly like the Python argparse
+// group; --format implies --one-line, --jsonl implies --watch, and a bare
+// --watch defaults to the card. There is no TUI in the Blood build yet —
+// the default skin is the card.
+
+pub struct CliErr {
+    pub code: u8 = 1,
+    pub msg: str = "",
+}
+
+pub struct Opts {
+    pub query: Option<str> = Option.None,
+    pub station: Option<str> = Option.None,
+    pub units: Option<wxnow.core.Units> = Option.None,
+    pub theme: Option<str> = Option.None,
+    pub preset: Option<str> = Option.None,
+    pub line_format: Option<str> = Option.None,
+    pub skin_json: bool = false,
+    pub skin_jsonl: bool = false,
+    pub skin_card: bool = false,
+    pub skin_oneline: bool = false,
+    pub skin_metrics: bool = false,
+    pub skin_metar: bool = false,
+    pub compare: Option<str> = Option.None,
+    pub mosaic: Option<Option<str>> = Option.None,
+    pub watch: bool = false,
+    pub offline: bool = false,
+    pub no_tui: bool = false,
+    pub config_path: Option<str> = Option.None,
+    pub print_config: bool = false,
+    pub show_version: bool = false,
+    pub show_help: bool = false,
+}
+
+fn slice_after(s: str, at: u64) -> str {
+    if at >= s.len() { return "" }
+    let v: view str = s[at..]
+    v.to_owned()
+}
+
+fn eq_value(arg: str, flag: str) -> Option<str> {
+    let prefix: str = "${flag}="
+    if arg.starts_with(prefix.clone()) {
+        Option.Some(slice_after(arg.clone(), prefix.len()))
+    } else {
+        Option.None
+    }
+}
+
+fn is_flag_like(s: str) -> bool {
+    s.starts_with("-") && s.len() > 1u64
+}
+
+fn invalid_choice(flag: str, v: str, choices: str) -> str {
+    "argument ${flag}: invalid choice: '${v}' (choose from ${choices})"
+}
+
+fn next_value(args: Vec<str>, i: u64, flag: str) -> Result<str, str> {
+    if i + 1u64 >= args.len() {
+        Result.Err("argument ${flag}: expected one argument")
+    } else {
+        Result.Ok(args[i + 1u64].clone())
+    }
+}
+
+fn set_units(mut opts: Opts, v: str) -> Result<(), str> {
+    match wxnow.core.Units.parse(v.clone()) {
+        Option.Some(u) => { opts.units = Option.Some(u); Result.Ok(()) }
+        Option.None => Result.Err(invalid_choice("--units", v.clone(), "'metric', 'imperial', 'aviation'")),
+    }
+}
+
+fn skin_count(o: Opts) -> u64 {
+    let n: u64 = 0u64
+    if o.skin_json { n += 1u64 }
+    if o.skin_jsonl { n += 1u64 }
+    if o.skin_card { n += 1u64 }
+    if o.skin_oneline { n += 1u64 }
+    if o.skin_metrics { n += 1u64 }
+    if o.skin_metar { n += 1u64 }
+    if o.compare is Option.Some(_) { n += 1u64 }
+    if o.mosaic is Option.Some(_) { n += 1u64 }
+    n
+}
+
+fn set_skin(mut o: Opts, which: str) -> Result<(), str> {
+    if skin_count(o.clone()) >= 1u64 {
+        return Result.Err("--json/--jsonl/--card/--one-line/--metrics/--compare/--mosaic/--metar are mutually exclusive")
+    }
+    match which {
+        "json" => { o.skin_json = true }
+        "jsonl" => { o.skin_jsonl = true }
+        "card" => { o.skin_card = true }
+        "oneline" => { o.skin_oneline = true }
+        "metrics" => { o.skin_metrics = true }
+        "metar" => { o.skin_metar = true }
+        _ => {}
+    }
+    Result.Ok(())
+}
+
+pub fn parse_args(args: Vec<str>) -> Result<Opts, str> {
+    let opts: Opts = Opts {}
+    let i: u64 = 0u64
+    let after_dashdash: bool = false
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if after_dashdash {
+            match set_positional(mut opts, arg.clone()) {
+                Result.Err(e) => { return Result.Err(e) }
+                Result.Ok(()) => {}
+            }
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            after_dashdash = true
+        } else if arg == "--help" || arg == "-h" {
+            opts.show_help = true
+        } else if arg == "--version" {
+            opts.show_version = true
+        } else if arg == "--json" {
+            match set_skin(mut opts, "json") { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+        } else if arg == "--jsonl" {
+            match set_skin(mut opts, "jsonl") { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+        } else if arg == "--card" {
+            match set_skin(mut opts, "card") { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+        } else if arg == "--one-line" {
+            match set_skin(mut opts, "oneline") { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+        } else if arg == "--metrics" {
+            match set_skin(mut opts, "metrics") { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+        } else if arg == "--metar" {
+            match set_skin(mut opts, "metar") { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+        } else if arg == "--watch" {
+            opts.watch = true
+        } else if arg == "--offline" {
+            opts.offline = true
+        } else if arg == "--no-tui" {
+            opts.no_tui = true
+        } else if arg == "--print-config" {
+            opts.print_config = true
+        } else if arg == "--mosaic" {
+            if skin_count(opts.clone()) >= 1u64 {
+                return Result.Err("--json/--jsonl/--card/--one-line/--metrics/--compare/--mosaic/--metar are mutually exclusive")
+            }
+            if i + 1u64 < args.len() && !is_flag_like(args[i + 1u64].clone()) {
+                opts.mosaic = Option.Some(Option.Some(args[i + 1u64].clone()))
+                i += 1u64
+            } else {
+                opts.mosaic = Option.Some(Option.None)
+            }
+        } else if eq_value(arg.clone(), "--mosaic") is Option.Some(_) {
+            if skin_count(opts.clone()) >= 1u64 {
+                return Result.Err("--json/--jsonl/--card/--one-line/--metrics/--compare/--mosaic/--metar are mutually exclusive")
+            }
+            match eq_value(arg.clone(), "--mosaic") {
+                Option.Some(v) => { opts.mosaic = Option.Some(Option.Some(v.clone())) }
+                Option.None => {}
+            }
+        } else if eq_value(arg.clone(), "--compare") is Option.Some(_) {
+            if skin_count(opts.clone()) >= 1u64 {
+                return Result.Err("--json/--jsonl/--card/--one-line/--metrics/--compare/--mosaic/--metar are mutually exclusive")
+            }
+            match eq_value(arg.clone(), "--compare") {
+                Option.Some(v) => { opts.compare = Option.Some(v.clone()) }
+                Option.None => {}
+            }
+        } else if arg == "--compare" {
+            if skin_count(opts.clone()) >= 1u64 {
+                return Result.Err("--json/--jsonl/--card/--one-line/--metrics/--compare/--mosaic/--metar are mutually exclusive")
+            }
+            match next_value(args.clone(), i, "--compare") {
+                Result.Err(e) => { return Result.Err(e) }
+                Result.Ok(v) => { opts.compare = Option.Some(v.clone()); i += 1u64 }
+            }
+        } else if eq_value(arg.clone(), "--units") is Option.Some(_) {
+            match eq_value(arg.clone(), "--units") {
+                Option.Some(v) => {
+                    match set_units(mut opts, v.clone()) { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+                }
+                Option.None => {}
+            }
+        } else if arg == "--units" {
+            match next_value(args.clone(), i, "--units") {
+                Result.Err(e) => { return Result.Err(e) }
+                Result.Ok(v) => {
+                    match set_units(mut opts, v.clone()) { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+                    i += 1u64
+                }
+            }
+        } else if eq_value(arg.clone(), "--theme") is Option.Some(_) {
+            match eq_value(arg.clone(), "--theme") {
+                Option.Some(v) => {
+                    match check_theme(v.clone()) { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+                    opts.theme = Option.Some(v.clone())
+                }
+                Option.None => {}
+            }
+        } else if arg == "--theme" {
+            match next_value(args.clone(), i, "--theme") {
+                Result.Err(e) => { return Result.Err(e) }
+                Result.Ok(v) => {
+                    match check_theme(v.clone()) { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+                    opts.theme = Option.Some(v.clone())
+                    i += 1u64
+                }
+            }
+        } else if eq_value(arg.clone(), "--preset") is Option.Some(_) {
+            match eq_value(arg.clone(), "--preset") {
+                Option.Some(v) => {
+                    match check_choice("--preset", v.clone(), ["default", "aviation", "marine", "fire", "running"]) { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+                    opts.preset = Option.Some(v.clone())
+                }
+                Option.None => {}
+            }
+        } else if arg == "--preset" {
+            match next_value(args.clone(), i, "--preset") {
+                Result.Err(e) => { return Result.Err(e) }
+                Result.Ok(v) => {
+                    match check_choice("--preset", v.clone(), ["default", "aviation", "marine", "fire", "running"]) { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+                    opts.preset = Option.Some(v.clone())
+                    i += 1u64
+                }
+            }
+        } else if eq_value(arg.clone(), "--format") is Option.Some(_) {
+            match eq_value(arg.clone(), "--format") {
+                Option.Some(v) => {
+                    match check_choice("--format", v.clone(), ["plain", "waybar", "tmux", "polybar"]) { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+                    opts.line_format = Option.Some(v.clone())
+                }
+                Option.None => {}
+            }
+        } else if arg == "--format" {
+            match next_value(args.clone(), i, "--format") {
+                Result.Err(e) => { return Result.Err(e) }
+                Result.Ok(v) => {
+                    match check_choice("--format", v.clone(), ["plain", "waybar", "tmux", "polybar"]) { Result.Err(e) => {
+                    return Result.Err(e)
+                }
+                Result.Ok(()) => {} }
+                    opts.line_format = Option.Some(v.clone())
+                    i += 1u64
+                }
+            }
+        } else if eq_value(arg.clone(), "--station") is Option.Some(_) {
+            match eq_value(arg.clone(), "--station") {
+                Option.Some(v) => { opts.station = Option.Some(v.clone()) }
+                Option.None => {}
+            }
+        } else if arg == "--station" {
+            match next_value(args.clone(), i, "--station") {
+                Result.Err(e) => { return Result.Err(e) }
+                Result.Ok(v) => { opts.station = Option.Some(v.clone()); i += 1u64 }
+            }
+        } else if eq_value(arg.clone(), "--config") is Option.Some(_) {
+            match eq_value(arg.clone(), "--config") {
+                Option.Some(v) => { opts.config_path = Option.Some(v.clone()) }
+                Option.None => {}
+            }
+        } else if arg == "--config" {
+            match next_value(args.clone(), i, "--config") {
+                Result.Err(e) => { return Result.Err(e) }
+                Result.Ok(v) => { opts.config_path = Option.Some(v.clone()); i += 1u64 }
+            }
+        } else if is_flag_like(arg.clone()) {
+            return Result.Err("unrecognized arguments: ${arg}")
+        } else {
+            match set_positional(mut opts, arg.clone()) {
+                Result.Err(e) => { return Result.Err(e) }
+                Result.Ok(()) => {}
+            }
+        }
+        i += 1u64
+    }
+    // validations mirroring cli.parse_args
+    match opts.line_format.clone() {
+        Option.Some(_) => {
+            if opts.skin_json || opts.skin_jsonl || opts.skin_card || opts.skin_metrics || opts.skin_metar || opts.compare is Option.Some(_) || opts.mosaic is Option.Some(_) {
+                return Result.Err("--format can only be used with --one-line")
+            }
+            opts.skin_oneline = true
+        }
+        Option.None => {}
+    }
+    if opts.watch && (opts.compare is Option.Some(_) || opts.mosaic is Option.Some(_)) {
+        return Result.Err("--watch cannot be used with --compare or --mosaic")
+    }
+    if opts.skin_jsonl {
+        opts.watch = true
+    } else if opts.watch && !(opts.skin_json || opts.skin_card || opts.skin_oneline || opts.skin_metrics || opts.skin_metar) {
+        opts.skin_card = true
+    }
+    Result.Ok(opts)
+}
+
+fn set_positional(mut o: Opts, arg: str) -> Result<(), str> {
+    match o.query.clone() {
+        Option.None => { o.query = Option.Some(arg.clone()); Result.Ok(()) }
+        Option.Some(_) => Result.Err("unrecognized arguments: ${arg}"),
+    }
+}
+
+fn check_theme(v: str) -> Result<(), str> {
+    match v {
+        "auto" | "night" | "day" | "high-contrast" | "colorblind" | "mono" => Result.Ok(()),
+        _ => Result.Err(invalid_choice("--theme", v.clone(), "'auto', 'night', 'day', 'high-contrast', 'colorblind', 'mono'")),
+    }
+}
+
+fn check_choice(flag: str, v: str, choices: [str]) -> Result<(), str> {
+    for c in choices {
+        if v == c { return Result.Ok(()) }
+    }
+    let shown: str = ""
+    let first: bool = true
+    for c in choices {
+        if first { shown = "'${c}'".clone(); first = false }
+        else { shown = "${shown}, '${c}'" }
+    }
+    Result.Err(invalid_choice(flag, v.clone(), shown.clone()))
+}
+
+pub const USAGE: str = r#"wxnow — a terminal instrument panel for the atmosphere as it is. Multiple sources, station-honest, zero forecast.
+
+usage: wxnow [OPTIONS] [LOCATION]
+
+LOCATION is a place, ICAO, IATA, lat,lon, or ZIP. Empty means IP guess (labeled).
+
+options:
+  --station ICAO         lock a METAR station id
+  --units metric|imperial|aviation
+  --theme auto|night|day|high-contrast|colorblind|mono
+  --json                 machine-readable snapshot
+  --jsonl                continuous JSON Lines stream (implies --watch)
+  --card                 one-shot card (the default skin in the Blood build)
+  --one-line             tmux / waybar / polybar line
+  --format plain|waybar|tmux|polybar   one-line skin (implies --one-line)
+  --metrics              Prometheus / OpenMetrics text
+  --compare A,B          diff two pins
+  --mosaic [Q,Q]         watch-list lines (config favorites if omitted)
+  --preset default|aviation|marine|fire|running
+  --metar                raw METAR only
+  --watch                refresh loop (reprints on observation change)
+  --offline              no network (Blood build has no disk cache yet)
+  --no-tui               accepted for compatibility (no TUI in Blood build)
+  --config PATH          path to config.toml
+  --print-config         write a sample config to stdout
+  --version
+  -h, --help             show this help
+
+Forecast is not a feature.
+"#;
+
+fn write_str(s: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+    if !s.ends_with("\n") {
+        std.sys.Stdio.write_out("\n")?
+    }
+}
+
+fn query_display(o: Opts, cfg: wxnow.fetch.Config) -> str {
+    match o.station.clone() {
+        Option.Some(s) => { return s.clone() }
+        Option.None => {}
+    }
+    match o.query.clone() {
+        Option.Some(s) => { return s.clone() }
+        Option.None => {}
+    }
+    match cfg.default_location.clone() {
+        Option.Some(d) => { return d.clone() }
+        Option.None => { return "this location" }
+    }
+}
+
+fn metar_raw_of(snap: wxnow.core.Snapshot) -> str {
+    match snap.primary() {
+        Option.Some(pv) => {
+            let o: wxnow.core.Observation = pv.to_owned()
+            match o.raw_metar.clone() {
+                Option.Some(r) => {
+                    if !r.is_empty() { return r.clone() }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    for o in snap.observations.clone() {
+        match o.raw_metar.clone() {
+            Option.Some(r) => {
+                if !r.is_empty() { return r.clone() }
+            }
+            Option.None => {}
+        }
+    }
+    ""
+}
+
+fn skin_text(o: Opts, cfg: wxnow.fetch.Config, snap: wxnow.core.Snapshot, offset_secs: i64, pretty_json: bool) -> str {
+    if o.skin_metrics {
+        return wxnow.render.render_metrics(snap.clone())
+    }
+    if o.skin_json || o.skin_jsonl {
+        return wxnow.render.render_json(snap.clone(), pretty_json)
+    }
+    if o.skin_oneline {
+        return wxnow.render.render_oneline(snap.clone(), cfg.units, cfg.line_format.clone())
+    }
+    let eff_offset: i64 = match snap.pin.utc_offset_secs {
+        Option.Some(v) => v,
+        Option.None => offset_secs,
+    }
+    wxnow.render.render_card(snap.clone(), cfg.units, cfg.card_width, eff_offset, cfg.use_color, cfg.show_raw, wxnow.fetch.pal_from_cfg(cfg.clone()))
+}
+
+fn run_once(o: Opts, cfg: wxnow.fetch.Config, offset_secs: i64) -> Result<u8, CliErr> needs { http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let snap: wxnow.core.Snapshot = match wxnow.fetch.fetch_snapshot(o.query.clone(), o.station.clone(), cfg, o.offline) {
+        Result.Ok(s) => s,
+        Result.Err(e) => {
+            // deferred via return of Err CliErr by caller path: encode here
+            return Result.Err(CliErr { code: 1u8, msg: e.clone() })
+        }
+    }
+    if o.skin_metar {
+        let raw: str = metar_raw_of(snap.clone())
+        if raw.is_empty() {
+            return Result.Err(CliErr { code: 1u8, msg: "no METAR available for ${query_display(o.clone(), cfg)}" })
+        }
+        write_str(raw.clone())?
+        return Result.Ok(0u8)
+    }
+    let text: str = skin_text(o.clone(), cfg, snap.clone(), offset_secs, !(o.skin_jsonl || o.watch))
+    write_str(text.clone())?
+    Result.Ok(0u8)
+}
+
+fn watch_loop(o: Opts, cfg: wxnow.fetch.Config, offset_secs: i64) -> () needs { http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.sys.Process } fails { std.sys.IoError } {
+    let last_key: str = ""
+    let first: bool = true
+    while true {
+        let sleep_secs: i64 = cfg.refresh_secs
+        if sleep_secs < 60i64 { sleep_secs = 60i64 }
+        match wxnow.fetch.fetch_snapshot(o.query.clone(), o.station.clone(), cfg, o.offline) {
+            Result.Err(e) => {
+                std.sys.Stdio.eprintln("wxnow: ${e}")
+            }
+            Result.Ok(snap) => {
+                let key: str = wxnow.render.change_key(snap.clone())
+                let changed: bool = key != last_key || first
+                last_key = key.clone()
+                if changed {
+                    if o.skin_metar {
+                        let raw: str = metar_raw_of(snap.clone())
+                        if raw.is_empty() {
+                            std.sys.Stdio.eprintln("wxnow: no METAR available for ${query_display(o.clone(), cfg)}")
+                        } else {
+                            write_str(raw.clone())?
+                        }
+                    } else {
+                        let text: str = skin_text(o.clone(), cfg, snap.clone(), offset_secs, false)
+                        write_str(text.clone())?
+                    }
+                    wxnow.fetch.notify_evaluate_emit(snap.clone(), cfg.clone())?
+                }
+                sleep_secs = wxnow.fetch.adaptive_refresh(snap.clone(), cfg.refresh_secs)
+            }
+        }
+        first = false
+        std.time.sleep(std.time.seconds(sleep_secs))
+    }
+}
+
+fn split_queries(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.split(",") {
+        let t: str = part.trim().clone()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+struct LoadedCli {
+    pub o: Opts = Opts {},
+    pub cfg: wxnow.fetch.Config = wxnow.fetch.Config {},
+    pub offset_secs: i64 = 0,
+    pub exit_code: i64 = -1i64,
+    pub tty: bool = false,
+}
+
+// Env-reaching startup (argv, config load, env-derived cache dir/keys are
+// resolved into plain Config data here). Kept separate from run_tasks:
+// std.sys.Env is not shareable into PoolTasks workers, so nothing in the
+// fetch chain may touch it after this phase.
+fn load_phase() -> LoadedCli needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { CliErr, std.sys.IoError } {
+    let args: Vec<str> = std.os.args()
+    let o: Opts = match parse_args(args.clone()) {
+        Result.Ok(v) => v,
+        Result.Err(e) => { fail CliErr { code: 2u8, msg: e.clone() } }
+    }
+    if o.show_help {
+        write_str(USAGE.clone())?
+        return LoadedCli { o: o.clone(), exit_code: 0i64 }
+    }
+    if o.show_version {
+        write_str("wxnow ${wxnow.core.VERSION}".clone())?
+        return LoadedCli { o: o.clone(), exit_code: 0i64 }
+    }
+    let cfg: wxnow.fetch.Config = wxnow.fetch.load_config(o.config_path.clone())
+    if o.print_config {
+        write_str(wxnow.fetch.SAMPLE_CONFIG.clone())?
+        match cfg.path.clone() {
+            Option.Some(p) => { std.sys.Stdio.eprintln("# default path: ${p}") }
+            Option.None => {}
+        }
+        return LoadedCli { o: o.clone(), cfg: cfg.clone(), exit_code: 0i64 }
+    }
+    // CLI overrides over config
+    match o.units {
+        Option.Some(u) => { cfg.units = u }
+        Option.None => {}
+    }
+    match o.theme.clone() {
+        Option.Some(t) => { cfg.theme = t.clone() }
+        Option.None => {}
+    }
+    match o.preset.clone() {
+        Option.Some(p) => { cfg.preset = p.clone() }
+        Option.None => {}
+    }
+    match o.line_format.clone() {
+        Option.Some(f) => { cfg.line_format = f.clone() }
+        Option.None => {}
+    }
+    cfg.offline = o.offline
+    let pal: wxnow.core.OmarchyPal = wxnow.core.load_omarchy_pal(cfg.theme.clone())
+    cfg.pal_fg = pal.fg
+    cfg.pal_bg = pal.bg
+    cfg.pal_accent = pal.accent
+    cfg.pal_muted = pal.muted
+    cfg.pal_urgent = pal.urgent
+    cfg.pal_green = pal.green
+    cfg.pal_yellow = pal.yellow
+    cfg.pal_cyan = pal.cyan
+    cfg.pal_light = pal.light
+    // Terminal detection: winsize on stdout succeeds only on a tty.
+    let tty_w: Option<std.sys.Winsize> = try { Option.Some(std.os.term_winsize(1)?) } catch { _ => Option.None }
+    let is_tty: bool = tty_w is Option.Some(_)
+    let tty_cols: u64 = match tty_w {
+        Option.Some(w) => w.cols.to_u64(),
+        Option.None => 0u64,
+    }
+    let no_color: bool = std.sys.Env.var("NO_COLOR") is Option.Some(_)
+    let term_dumb: bool = (std.sys.Env.var("TERM") ?? "") == "dumb"
+    cfg.use_color = is_tty && !no_color && !term_dumb && cfg.theme != "mono"
+    let mut_cols: u64 = tty_cols
+    if mut_cols == 0u64 {
+        match std.sys.Env.var("COLUMNS") {
+            Option.Some(cs) => {
+                let parsed: Option<u64> = try { Option.Some(std.num.parse_u64(cs.clone())?) } catch { _ => Option.None }
+                match parsed {
+                    Option.Some(n) => { mut_cols = n }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    if mut_cols > 0u64 { cfg.card_width = mut_cols }
+    // NWS contact prompt: interactive card/TUI-default runs only, once,
+    // exactly like the Python build (never delays machine-readable skins).
+    let want_tui_like: bool = !o.skin_json && !o.skin_jsonl && !o.skin_card && !o.skin_oneline && !o.skin_metar && !o.skin_metrics && !o.no_tui
+    if is_tty && cfg.contact == "wxnow@localhost" && (want_tui_like || o.skin_card || o.no_tui) {
+        std.sys.Stdio.eprintln("NWS asks for a contact email in wxnow's User-Agent (enter to skip):")
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _nread: u64 = try { std.sys.Stdio.read_in(mut buf)? } catch { _ => 0u64 }
+        let entered: str = try { buf.to_str()? } catch { _ => "" }
+        let contact_v: str = entered.trim().clone()
+        if !contact_v.is_empty() {
+            cfg.contact = contact_v.clone()
+            wxnow.fetch.save_config(cfg.clone())
+        }
+    }
+    let off_try: Option<i64> = try { Option.Some(std.sys.Clock.zone_offset(std.sys.Clock.wall())?) } catch { _ => Option.None }
+    let offset_secs: i64 = match off_try {
+        Option.Some(v) => v,
+        Option.None => 0i64,
+    }
+    LoadedCli { o: o.clone(), cfg: cfg.clone(), offset_secs: offset_secs, tty: is_tty }
+}
+
+fn run_compare(o: Opts, cfg: wxnow.fetch.Config, spec: str) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { CliErr, std.sys.IoError } {
+    let parts: Vec<str> = split_queries(spec.clone())
+    if parts.len() != 2u64 {
+        fail CliErr { code: 1u8, msg: "--compare needs two queries, e.g. KTUL,KBOS" }
+    }
+    let (a_r, b_r) = all {
+        wxnow.fetch.fetch_snapshot(Option.Some(parts[0u64].clone()), Option.None, cfg.clone(), o.offline),
+        wxnow.fetch.fetch_snapshot(Option.Some(parts[1u64].clone()), Option.None, cfg.clone(), o.offline)
+    }
+    let a: wxnow.core.Snapshot = match a_r {
+        Result.Ok(s) => s,
+        Result.Err(e) => { fail CliErr { code: 1u8, msg: e.clone() } }
+    }
+    let b: wxnow.core.Snapshot = match b_r {
+        Result.Ok(s) => s,
+        Result.Err(e) => { fail CliErr { code: 1u8, msg: e.clone() } }
+    }
+    write_str(wxnow.render.render_compare(a.clone(), b.clone(), cfg.units))?
+    0u8
+}
+
+fn run_mosaic(o: Opts, cfg: wxnow.fetch.Config, inner: Option<str>) -> u8 needs { http.Client, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { CliErr, std.sys.IoError } {
+    let queries: Vec<str> = match inner.clone() {
+        Option.Some(list) => split_queries(list.clone()),
+        Option.None => cfg.favorites.clone(),
+    }
+    if queries.is_empty() {
+        fail CliErr { code: 1u8, msg: "no locations — pin favorites or pass --mosaic KTUL,LIRN" }
+    }
+    let deduped: Vec<str> = []
+    for q in queries.clone() {
+        if !deduped.contains(q.clone()) { deduped.push(q.clone()) }
+    }
+    let (r0, r1, r2) = mosaic_wave(0u64, deduped.clone(), cfg.clone(), o.offline)
+    let (r3, r4, r5) = mosaic_wave(3u64, deduped.clone(), cfg.clone(), o.offline)
+    let results: Vec<Result<wxnow.core.Snapshot, str>> = [r0, r1, r2, r3, r4, r5]
+    for res in results {
+        match res {
+            Result.Ok(snap) => {
+                write_str(wxnow.render.mosaic_line(snap.clone(), cfg.units))?
+            }
+            Result.Err(_) => {}
+        }
+    }
+    0u8
+}
+
+fn mosaic_wave(start: u64, queries: Vec<str>, cfg: wxnow.fetch.Config, offline: bool) -> (Result<wxnow.core.Snapshot, str>, Result<wxnow.core.Snapshot, str>, Result<wxnow.core.Snapshot, str>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    all {
+        mosaic_slot(start, queries.clone(), cfg.clone(), offline),
+        mosaic_slot(start + 1u64, queries.clone(), cfg.clone(), offline),
+        mosaic_slot(start + 2u64, queries.clone(), cfg.clone(), offline)
+    }
+}
+
+fn mosaic_slot(idx: u64, queries: Vec<str>, cfg: wxnow.fetch.Config, offline: bool) -> Result<wxnow.core.Snapshot, str> needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if idx < queries.len() {
+        wxnow.fetch.fetch_snapshot_light(Option.Some(queries[idx].clone()), Option.None, cfg.clone(), offline, true)
+    } else {
+        Result.Err("unused")
+    }
+}
+
+fn run_tasks(o: Opts, cfg: wxnow.fetch.Config, offset_secs: i64) -> u8 needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.sys.Process } fails { CliErr, std.sys.IoError } {
+    match o.compare.clone() {
+        Option.Some(spec) => {
+            return run_compare(o.clone(), cfg.clone(), spec.clone())?
+        }
+        Option.None => {}
+    }
+    match o.mosaic.clone() {
+        Option.Some(inner) => {
+            return run_mosaic(o.clone(), cfg.clone(), inner)?
+        }
+        Option.None => {}
+    }
+    if o.watch {
+        watch_loop(o.clone(), cfg, offset_secs)?
+        return 0u8
+    }
+    let once_result: Result<u8, CliErr> = run_once(o.clone(), cfg, offset_secs)?
+    match once_result {
+        Result.Ok(code) => { return code }
+        Result.Err(e) => { fail e }
+    }
+}
+
+fn want_tui_like(o: Opts) -> bool {
+    !o.skin_json && !o.skin_jsonl && !o.skin_card && !o.skin_oneline && !o.skin_metar && !o.skin_metrics && !o.no_tui && !o.watch
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.ExitCleanup } {
+        try {
+            let loaded: LoadedCli = load_phase()?
+            if loaded.exit_code >= 0i64 {
+                loaded.exit_code.to_u8()
+            } else if loaded.tty && want_tui_like(loaded.o.clone()) {
+                wxnow.tui.run_tui(loaded.cfg.clone(), loaded.o.station.clone(), loaded.o.query.clone(), loaded.offset_secs)
+            } else {
+                run_tasks(loaded.o.clone(), loaded.cfg.clone(), loaded.offset_secs)?
+            }
+        } catch {
+            CliErr { code, msg } => {
+                std.sys.Stdio.eprintln("wxnow: ${msg}")
+                if code == 2u8 {
+                    std.sys.Stdio.eprintln(USAGE.clone())
+                }
+                code
+            }
+            std.sys.IoError { .. } => 1u8,
+        }
+    }
+}
+
+fn must_parse(args: Vec<str>) -> Opts {
+    match parse_args(args) {
+        Result.Ok(o) => o,
+        Result.Err(_) => {
+            assert false
+            Opts {}
+        }
+    }
+}
+
+test "parse defaults" {
+    let o: Opts = must_parse(["KTUL"])
+    assert o.query == .Some("KTUL")
+    assert !o.watch
+    assert !o.skin_json
+}
+
+test "parse validation" {
+    assert match parse_args(["--json", "--card", "KTUL"]) {
+        Result.Err(_) => true,
+        Result.Ok(_) => false,
+    }
+    assert match parse_args(["--format", "json", "KTUL"]) {
+        Result.Err(_) => true,
+        Result.Ok(_) => false,
+    }
+    let f: Opts = must_parse(["--format", "waybar", "KTUL"])
+    assert f.skin_oneline
+    assert match parse_args(["--watch", "--compare", "A,B"]) {
+        Result.Err(_) => true,
+        Result.Ok(_) => false,
+    }
+    let j: Opts = must_parse(["--jsonl", "KTUL"])
+    assert j.watch && j.skin_jsonl
+    let w: Opts = must_parse(["--watch", "KTUL"])
+    assert w.skin_card
+    assert match parse_args(["--bogus"]) {
+        Result.Err(_) => true,
+        Result.Ok(_) => false,
+    }
+}
+
+test "parse mosaic optional value" {
+    let m: Opts = must_parse(["--mosaic", "KTUL,KBOS"])
+    match m.mosaic {
+        Option.Some(Option.Some(v)) => { assert v == "KTUL,KBOS" }
+        _ => { assert false }
+    }
+    let bare: Opts = must_parse(["--mosaic"])
+    assert match parse_args(["--mosaic", "--json"]) {
+        Result.Err(_) => true,
+        Result.Ok(_) => false,
+    }
+    match bare.mosaic {
+        Option.Some(Option.None) => {}
+        _ => { assert false }
+    }
+}

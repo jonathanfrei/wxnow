@@ -1,0 +1,711 @@
+namespace wxnow.metar
+
+// METAR/SPECI decoder. Mirrors src/wxnow/metar_decode.py token-for-token in
+// behavior, without regex: every group is recognized by shape.
+
+pub struct Metar {
+    pub raw: str = "",
+    pub station: Option<str> = Option.None,
+    pub time_dhm: Option<(i64, i64, i64)> = Option.None,
+    pub auto: bool = false,
+    pub cor: bool = false,
+    pub speci: bool = false,
+    pub wind_dir: Option<i64> = Option.None,
+    pub wind_vrb: bool = false,
+    pub wind_kt: Option<f64> = Option.None,
+    pub gust_kt: Option<f64> = Option.None,
+    pub wind_var: Option<(i64, i64)> = Option.None,
+    pub vis_m: Option<f64> = Option.None,
+    pub vis_plus: bool = false,
+    pub cavok: bool = false,
+    pub wx: Option<str> = Option.None,
+    pub wx_text: Option<str> = Option.None,
+    pub clouds: Vec<(str, Option<i64>)> = [],
+    pub temp_c: Option<f64> = Option.None,
+    pub dew_c: Option<f64> = Option.None,
+    pub altim_inhg: Option<f64> = Option.None,
+    pub slp_hpa: Option<f64> = Option.None,
+    pub pres_code: Option<i64> = Option.None,
+    pub pres_change_hpa: Option<f64> = Option.None,
+    pub precip_1h_in: Option<f64> = Option.None,
+    pub flags: Vec<str> = [],
+    pub remarks: str = "",
+}
+
+fn byte_at(s: str, i: u64) -> u8 { s.byte(i) }
+
+fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+fn is_upper_alnum(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let j: u64 = 0u64
+    while j < s.len() {
+        if !is_digit(s.byte(j)) { return false }
+        j += 1u64
+    }
+    true
+}
+
+fn parse_i64_opt(s: str) -> Option<i64> {
+    let r: Option<i64> = try { Option.Some(std.num.parse_i64(s)?) } catch { _ => Option.None }
+    r
+}
+
+fn parse_f64_opt(s: str) -> Option<f64> {
+    let r: Option<f64> = try { Option.Some(std.num.parse_f64(s)?) } catch { _ => Option.None }
+    r
+}
+
+fn slice_range(s: str, a: u64, b: u64) -> str {
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+fn slice_from(s: str, a: u64) -> str {
+    if a >= s.len() { return "" }
+    let v: view str = s[a..]
+    v.to_owned()
+}
+
+fn tokens_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in s.split(" ") {
+        let t: str = tok.trim().clone()
+        if !t.is_empty() { out.push(t) }
+    }
+    // tabs as separators too
+    if out.len() == 1u64 && out[0u64].contains("\t") {
+        let out2: Vec<str> = []
+        for tok in out[0u64].split("\t") {
+            let t2: str = tok.trim().clone()
+            if !t2.is_empty() { out2.push(t2) }
+        }
+        return out2
+    }
+    out
+}
+
+fn is_station_tok(t: str) -> bool {
+    if t.len() != 4u64 { return false }
+    let b0: u8 = t.byte(0u64)
+    if b0 < 65u8 || b0 > 90u8 { return false }
+    let i: u64 = 1u64
+    while i < 4u64 {
+        if !is_upper_alnum(t.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn num_temp(tok: str) -> Option<f64> {
+    if tok.is_empty() || tok == "//" { return Option.None }
+    let neg: bool = tok.starts_with("M")
+    let body: str = if neg { slice_from(tok, 1u64) } else { tok.clone() }
+    match parse_f64_opt(body) {
+        Option.None => Option.None,
+        Option.Some(v) => {
+            if v < -100.0 || v > 60.0 { Option.None }
+            else if neg { Option.Some(-v) } else { Option.Some(v) }
+        }
+    }
+}
+
+fn tgroup_value(blob: str) -> f64 {
+    if blob.len() != 4u64 { return 0.0 }
+    let b0: u8 = blob.byte(0u64)
+    if b0 != 48u8 && b0 != 49u8 { return 0.0 }
+    let sign: f64 = if b0 == 49u8 { -1.0 } else { 1.0 }
+    match parse_i64_opt(slice_from(blob, 1u64)) {
+        Option.Some(n) => sign * n.to_f64() / 10.0,
+        Option.None => 0.0,
+    }
+}
+
+fn is_descriptor(pair: str) -> bool {
+    match pair {
+        "MI" | "PR" | "BC" | "DR" | "BL" | "SH" | "TS" | "FZ" => true,
+        _ => false,
+    }
+}
+
+fn is_phenomenon(pair: str) -> bool {
+    match pair {
+        "DZ" | "RA" | "SN" | "SG" | "IC" | "PL" | "GR" | "GS" | "UP" | "BR" | "FG" | "FU" | "VA" | "DU" | "SA" | "HZ" | "PY" | "PO" | "SQ" | "FC" | "SS" | "DS" => true,
+        _ => false,
+    }
+}
+
+fn pair_at(t: str, at: u64) -> str { slice_range(t, at, at + 2u64) }
+
+fn is_wx_token(tok: str) -> bool {
+    if tok.is_empty() { return false }
+    let rest: str = tok.clone()
+    if rest.starts_with("+") || rest.starts_with("-") {
+        rest = slice_from(rest, 1u64)
+    } else if rest.starts_with("VC") {
+        rest = slice_from(rest, 2u64)
+    }
+    if rest.len() < 2u64 || rest.len() % 2u64 != 0u64 { return false }
+    let desc_count: u64 = 0u64
+    while rest.len() >= 2u64 && desc_count < 2u64 && is_descriptor(pair_at(rest, 0u64)) {
+        rest = slice_from(rest, 2u64)
+        desc_count += 1u64
+    }
+    if rest.is_empty() { return false }
+    while rest.len() >= 2u64 {
+        if !is_phenomenon(pair_at(rest, 0u64)) { return false }
+        rest = slice_from(rest, 2u64)
+    }
+    true
+}
+
+fn parse_sm_value(tok: str) -> Option<f64> {
+    // tok ends with SM, no leading whole-number token (handled by caller).
+    if !tok.ends_with("SM") { return Option.None }
+    let s: str = slice_range(tok, 0u64, tok.len() - 2u64)
+    if s.starts_with("P") { s = slice_from(s, 1u64) }
+    let less: bool = s.starts_with("M")
+    if less { s = slice_from(s, 1u64) }
+    if s.is_empty() { return Option.None }
+    let miles: Option<f64> = if s.contains("/") {
+        let parts: Vec<str> = s.split("/")
+        if parts.len() != 2u64 { Option.None } else {
+            match (parse_f64_opt(parts[0u64].clone()), parse_f64_opt(parts[1u64].clone())) {
+                (Option.Some(n), Option.Some(d)) => {
+                    if d == 0.0 { Option.None } else { Option.Some(n / d) }
+                }
+                _ => Option.None,
+            }
+        }
+    } else {
+        parse_f64_opt(s.clone())
+    }
+    match miles {
+        Option.None => Option.None,
+        Option.Some(m) => {
+            let mm: f64 = if less && m < 0.0 { 0.0 } else { m }
+            Option.Some(mm * 1609.344)
+        }
+    }
+}
+
+fn cloud_parse(tok: str) -> Option<(str, Option<i64>)> {
+    let covers3: [str] = ["FEW", "SCT", "BKN", "OVC", "CLR", "SKC", "NSC", "NCD"]
+    let cover: str = ""
+    let rest_at: u64 = 0u64
+    for c in covers3 {
+        if tok.starts_with(c) {
+            cover = c.clone()
+            rest_at = 3u64
+            break
+        }
+    }
+    if cover.is_empty() {
+        if tok.starts_with("VV") {
+            cover = "VV"
+            rest_at = 2u64
+        } else {
+            return Option.None
+        }
+    }
+    let rest: str = slice_from(tok, rest_at)
+    let conv: str = ""
+    if rest.ends_with("CB") {
+        conv = "CB"
+        rest = slice_range(rest, 0u64, rest.len() - 2u64)
+    } else if rest.ends_with("TCU") {
+        conv = "TCU"
+        rest = slice_range(rest, 0u64, rest.len() - 3u64)
+    }
+    if rest.is_empty() {
+        return Option.Some(("${cover}${conv}", Option.None))
+    }
+    if rest.len() == 3u64 && all_digits(rest.clone()) {
+        match parse_i64_opt(rest) {
+            Option.Some(n) => Option.Some(("${cover}${conv}", Option.Some(n * 100i64))),
+            Option.None => Option.None,
+        }
+    } else {
+        Option.None
+    }
+}
+
+fn temp_side_ok(s: str) -> bool {
+    if s == "//" { return true }
+    let body: str = s.clone()
+    if body.starts_with("M") { body = slice_from(body, 1u64) }
+    body.len() == 2u64 && all_digits(body)
+}
+
+pub fn parse_metar(raw_in: str) -> Metar {
+    let raw: str = raw_in.trim().clone()
+    let m: Metar = Metar { raw: raw.clone() }
+    if raw.is_empty() { return m }
+    let all_tokens: Vec<str> = tokens_of(raw.clone())
+    // split body / remarks at RMK
+    let body_tokens: Vec<str> = []
+    let rmk_tokens: Vec<str> = []
+    let seen_rmk: bool = false
+    for tok in all_tokens {
+        if tok == "RMK" { seen_rmk = true; continue }
+        if seen_rmk { rmk_tokens.push(tok.clone()) } else { body_tokens.push(tok.clone()) }
+    }
+    m.remarks = std.text.join(rmk_tokens.clone(), " ")
+
+    if body_tokens.len() >= 1u64 && body_tokens[0u64] == "SPECI" {
+        m.speci = true
+        m.flags.push("SPECI")
+    }
+    if body_tokens.len() >= 2u64 && body_tokens[1u64] == "SPECI" {
+        m.speci = true
+        if !m.flags.contains("SPECI") { m.flags.push("SPECI") }
+    }
+    for tok in body_tokens.clone() {
+        if tok == "AUTO" {
+            m.auto = true
+            if !m.flags.contains("AUTO") { m.flags.push("AUTO") }
+        }
+        if tok == "COR" {
+            m.cor = true
+            if !m.flags.contains("COR") { m.flags.push("COR") }
+        }
+    }
+    for tok in body_tokens.clone() {
+        if tok == "METAR" || tok == "SPECI" || tok == "AUTO" || tok == "COR" { continue }
+        if is_station_tok(tok.clone()) {
+            m.station = Option.Some(tok.clone())
+            break
+        }
+    }
+    for tok in body_tokens.clone() {
+        if tok.len() == 7u64 && tok.ends_with("Z") {
+            let digits: str = slice_range(tok.clone(), 0u64, 6u64)
+            if all_digits(digits.clone()) {
+                let dd: Option<i64> = parse_i64_opt(slice_range(digits.clone(), 0u64, 2u64))
+                let hh: Option<i64> = parse_i64_opt(slice_range(digits.clone(), 2u64, 4u64))
+                let mm2: Option<i64> = parse_i64_opt(slice_range(digits.clone(), 4u64, 6u64))
+                match (dd, hh, mm2) {
+                    (Option.Some(d), Option.Some(h), Option.Some(mi)) => {
+                        m.time_dhm = Option.Some((d, h, mi))
+                    }
+                    _ => {}
+                }
+                break
+            }
+        }
+    }
+    // wind
+    for tok in body_tokens.clone() {
+        let unit: str = ""
+        let core: str = ""
+        if tok.ends_with("KT") { unit = "KT"; core = slice_range(tok.clone(), 0u64, tok.len() - 2u64) }
+        else if tok.ends_with("MPS") { unit = "MPS"; core = slice_range(tok.clone(), 0u64, tok.len() - 3u64) }
+        else if tok.ends_with("KMH") { unit = "KMH"; core = slice_range(tok.clone(), 0u64, tok.len() - 3u64) }
+        else { continue }
+        if core.len() < 5u64 { continue }
+        let dirpart: str = slice_range(core.clone(), 0u64, 3u64)
+        let rem: str = slice_from(core.clone(), 3u64)
+        let vrb: bool = dirpart == "VRB"
+        if !vrb && !all_digits(dirpart.clone()) { continue }
+        // split gust
+        let spd_s: str = rem.clone()
+        let gst_s: str = ""
+        let gi: Option<u64> = find_byte_in(rem.clone(), 71u8)
+        match gi {
+            Option.Some(gpos) => {
+                spd_s = slice_range(rem.clone(), 0u64, gpos)
+                gst_s = slice_from(rem.clone(), gpos + 1u64)
+            }
+            Option.None => {}
+        }
+        if !all_digits(spd_s.clone()) { continue }
+        if !gst_s.is_empty() && !all_digits(gst_s.clone()) { continue }
+        let dir_val: Option<i64> = if vrb {
+            Option.None
+        } else {
+            match parse_i64_opt(dirpart.clone()) {
+                Option.Some(dv) => {
+                    if dv >= 0i64 && dv <= 360i64 { Option.Some(dv) } else { Option.None }
+                }
+                Option.None => Option.None,
+            }
+        }
+        let spd_f: f64 = 0.0
+        match parse_f64_opt(spd_s.clone()) {
+            Option.Some(v) => {
+                spd_f = v
+                if spd_f < 0.0 || spd_f > 200.0 { spd_f = 0.0 }
+            }
+            Option.None => { spd_f = 0.0 }
+        }
+        let gst_f: Option<f64> = Option.None
+        if !gst_s.is_empty() {
+            match parse_f64_opt(gst_s.clone()) {
+                Option.Some(v) => {
+                    if v >= 0.0 && v <= 200.0 { gst_f = Option.Some(v) }
+                }
+                Option.None => {}
+            }
+        }
+        let conv: f64 = if unit == "MPS" { 1.94384449244 } else if unit == "KMH" { 0.540005578509594 } else { 1.0 }
+        m.wind_vrb = vrb
+        m.wind_dir = dir_val
+        m.wind_kt = Option.Some(spd_f * conv)
+        match gst_f {
+            Option.Some(g) => { m.gust_kt = Option.Some(g * conv) }
+            Option.None => {}
+        }
+        break
+    }
+    // wind variable e.g. 180V260
+    for tok in body_tokens.clone() {
+        if tok.len() == 7u64 && tok.byte(3u64) == 86u8 {
+            let a: str = slice_range(tok.clone(), 0u64, 3u64)
+            let b: str = slice_from(tok.clone(), 4u64)
+            if all_digits(a.clone()) && all_digits(b.clone()) {
+                match (parse_i64_opt(a), parse_i64_opt(b)) {
+                    (Option.Some(x), Option.Some(y)) => { m.wind_var = Option.Some((x, y)) }
+                    _ => {}
+                }
+                break
+            }
+        }
+    }
+    for tok in body_tokens.clone() {
+        if tok == "CAVOK" {
+            m.cavok = true
+            m.vis_m = Option.Some(10000.0)
+            m.vis_plus = true
+            break
+        }
+    }
+    // visibility SM (with optional leading whole-number token e.g. "1 1/2SM")
+    let vis_found: bool = false
+    let ti: u64 = 0u64
+    while ti < body_tokens.len() {
+        let tok: str = body_tokens[ti].clone()
+        if tok.ends_with("SM") {
+            // fraction form with leading whole?
+            let direct: Option<f64> = parse_sm_value(tok.clone())
+            let combined: Option<f64> = Option.None
+            if ti >= 1u64 {
+                let prev: str = body_tokens[ti - 1u64].clone()
+                if prev.len() <= 2u64 && all_digits(prev.clone()) && tok.contains("/") {
+                    match parse_sm_value(tok.clone()) {
+                        Option.Some(frac_m) => {
+                            match parse_f64_opt(prev.clone()) {
+                                Option.Some(whole) => {
+                                    // frac_m is meters of fraction only when tok has no whole part;
+                                    // parse_sm_value of "1/2SM" = 0.5mi in meters. Add whole miles.
+                                    combined = Option.Some(frac_m + whole * 1609.344)
+                                }
+                                Option.None => {}
+                            }
+                        }
+                        Option.None => {}
+                    }
+                }
+            }
+            match combined {
+                Option.Some(v) => { m.vis_m = Option.Some(v); vis_found = true }
+                Option.None => {
+                    match direct {
+                        Option.Some(v) => { m.vis_m = Option.Some(v); vis_found = true }
+                        Option.None => {}
+                    }
+                }
+            }
+            break
+        }
+        ti += 1u64
+    }
+    if !vis_found && !m.cavok {
+        for tok in body_tokens.clone() {
+            if tok.len() == 4u64 && all_digits(tok.clone()) {
+                match parse_i64_opt(tok.clone()) {
+                    Option.Some(val) => {
+                        if val == 9999i64 {
+                            m.vis_m = Option.Some(10000.0)
+                            m.vis_plus = true
+                        } else {
+                            m.vis_m = Option.Some(val.to_f64())
+                        }
+                        break
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+    // present weather tokens
+    let wx_found: Vec<str> = []
+    for tok in body_tokens.clone() {
+        if tok == "METAR" || tok == "SPECI" || tok == "AUTO" || tok == "COR" || tok == "CAVOK" || tok == "NOSIG" { continue }
+        if is_wx_token(tok.clone()) { wx_found.push(tok.clone()) }
+    }
+    if !wx_found.is_empty() {
+        let wxs: str = std.text.join(wx_found, " ")
+        m.wx = Option.Some(wxs.clone())
+        m.wx_text = Option.Some(wxnow.core.decode_metar_wx(Option.Some(wxs)))
+    }
+    // clouds
+    if !m.cavok {
+        for tok in body_tokens.clone() {
+            match cloud_parse(tok.clone()) {
+                Option.Some(c) => { m.clouds.push(c) }
+                Option.None => {}
+            }
+        }
+    }
+    // temp/dew: last matching token
+    let tm_td: str = ""
+    for tok in body_tokens.clone() {
+        if tok.contains("/") && !tok.ends_with("SM") && !tok.starts_with("A") {
+            let parts: Vec<str> = tok.split("/")
+            if parts.len() == 2u64 && temp_side_ok(parts[0u64].clone()) && temp_side_ok(parts[1u64].clone()) {
+                tm_td = tok.clone()
+            }
+        }
+    }
+    if !tm_td.is_empty() {
+        let parts: Vec<str> = tm_td.split("/")
+        m.temp_c = num_temp(parts[0u64].clone())
+        m.dew_c = num_temp(parts[1u64].clone())
+        match (m.temp_c, m.dew_c) {
+            (Option.Some(tc), Option.Some(dc)) => {
+                if dc > tc { m.dew_c = Option.Some(tc) }
+            }
+            _ => {}
+        }
+    }
+    // altimeter
+    for tok in body_tokens.clone() {
+        if tok.len() == 5u64 && tok.starts_with("A") {
+            let digits: str = slice_from(tok.clone(), 1u64)
+            if all_digits(digits.clone()) {
+                match parse_i64_opt(digits) {
+                    Option.Some(n) => { m.altim_inhg = Option.Some(n.to_f64() / 100.0) }
+                    Option.None => {}
+                }
+            }
+        }
+        if tok.len() == 5u64 && tok.starts_with("Q") {
+            let digits2: str = slice_from(tok.clone(), 1u64)
+            if all_digits(digits2.clone()) {
+                match parse_i64_opt(digits2) {
+                    Option.Some(q) => {
+                        if q >= 800i64 && q <= 1100i64 {
+                            m.altim_inhg = Option.Some(q.to_f64() / 33.8638866667)
+                            m.slp_hpa = Option.Some(q.to_f64())
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+    // remarks groups
+    for tok in rmk_tokens.clone() {
+        if tok == "AO2" && !m.flags.contains("AO2") { m.flags.push("AO2") }
+        if tok == "AO1" && !m.flags.contains("AO1") { m.flags.push("AO1") }
+        if tok == "$" && !m.flags.contains("maintenance $") { m.flags.push("maintenance $") }
+    }
+    if m.remarks.ends_with("$") && !m.flags.contains("maintenance $") {
+        m.flags.push("maintenance $")
+    }
+    for tok in rmk_tokens.clone() {
+        if tok.len() == 6u64 && tok.starts_with("SLP") {
+            let digits: str = slice_from(tok.clone(), 3u64)
+            if all_digits(digits.clone()) {
+                match parse_i64_opt(digits) {
+                    Option.Some(n) => {
+                        let slp: f64 = if n < 500i64 { 1000.0 + n.to_f64() / 10.0 } else { 900.0 + n.to_f64() / 10.0 }
+                        if slp >= 850.0 && slp <= 1100.0 { m.slp_hpa = Option.Some(slp) }
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        if tok.len() == 9u64 && tok.starts_with("T") {
+            let b1: str = slice_range(tok.clone(), 1u64, 5u64)
+            let b2: str = slice_range(tok.clone(), 5u64, 9u64)
+            let c1: u8 = b1.byte(0u64)
+            let c2: u8 = b2.byte(0u64)
+            if (c1 == 48u8 || c1 == 49u8) && (c2 == 48u8 || c2 == 49u8)
+                && all_digits(slice_from(b1.clone(), 1u64)) && all_digits(slice_from(b2.clone(), 1u64)) {
+                m.temp_c = Option.Some(tgroup_value(b1.clone()))
+                m.dew_c = Option.Some(tgroup_value(b2.clone()))
+            }
+        }
+        if tok.len() == 5u64 && tok.starts_with("5") {
+            let code_s: str = slice_range(tok.clone(), 1u64, 2u64)
+            let chg_s: str = slice_from(tok.clone(), 2u64)
+            if all_digits(code_s.clone()) && all_digits(chg_s.clone()) {
+                match (parse_i64_opt(code_s.clone()), parse_i64_opt(chg_s.clone())) {
+                    (Option.Some(code), Option.Some(chg)) => {
+                        m.pres_code = Option.Some(code)
+                        let chgf: f64 = chg.to_f64() / 10.0
+                        if code >= 5i64 { chgf = -chgf }
+                        m.pres_change_hpa = Option.Some(chgf)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if tok.len() == 5u64 && tok.starts_with("P") {
+            let digits3: str = slice_from(tok.clone(), 1u64)
+            if all_digits(digits3.clone()) {
+                match parse_i64_opt(digits3) {
+                    Option.Some(n) => { m.precip_1h_in = Option.Some(n.to_f64() / 100.0) }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+    if m.wx_text is Option.None { m.wx_text = Option.Some("none") }
+    m
+}
+
+fn find_byte_in(s: str, want: u8) -> Option<u64> {
+    let j: u64 = 0u64
+    while j < s.len() {
+        if s.byte(j) == want { return Option.Some(j) }
+        j += 1u64
+    }
+    Option.None
+}
+
+// Civil date <-> days (Howard Hinnant algorithms), avoiding std.time.Month.
+fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y: i64 = if m <= 2i64 { y_in - 1i64 } else { y_in }
+    let era: i64 = if y >= 0i64 { y } else { y - 399i64 } / 400i64
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + d - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z: i64 = z_in + 719468i64
+    let era: i64 = if z >= 0i64 { z } else { z - 146096i64 } / 146097i64
+    let doe: i64 = z - era * 146097i64
+    let yoe: i64 = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y: i64 = yoe + era * 400i64
+    let doy: i64 = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp: i64 = (5i64 * doy + 2i64) / 153i64
+    let d: i64 = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m: i64 = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let yy: i64 = if m <= 2i64 { y + 1i64 } else { y }
+    (yy, m, d)
+}
+
+fn is_leap(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || y % 400i64 == 0i64
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => { if is_leap(y) { 29 } else { 28 } }
+        _ => 30,
+    }
+}
+
+pub fn metar_observed_at(raw: str, now_epoch: i64) -> Option<i64> {
+    let parsed: Metar = parse_metar(raw)
+    match parsed.time_dhm {
+        Option.None => Option.None,
+        Option.Some(dhm) => {
+            let (day, hour, minute): (i64, i64, i64) = dhm
+            let now_days: i64 = floor_div(now_epoch, 86400i64)
+            let (mut_y, mut_m, _d): (i64, i64, i64) = civil_from_days(now_days)
+            let y: i64 = mut_y
+            let mo: i64 = mut_m
+            if day > days_in_month(y, mo) || day < 1i64 {
+                if mo == 1i64 { mo = 12i64; y -= 1i64 } else { mo -= 1i64 }
+            }
+            let epoch: i64 = days_from_civil(y, mo, day) * 86400i64 + hour * 3600i64 + minute * 60i64
+            if epoch - now_epoch > 1800i64 {
+                if mo == 1i64 { mo = 12i64; y -= 1i64 } else { mo -= 1i64 }
+                if day <= days_in_month(y, mo) {
+                    epoch = days_from_civil(y, mo, day) * 86400i64 + hour * 3600i64 + minute * 60i64
+                }
+            }
+            Option.Some(epoch)
+        }
+    }
+}
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+test "ktul sample" {
+    let m: Metar = parse_metar("METAR KTUL 311553Z 22006KT 10SM FEW250 33/19 A3004 RMK AO2 SLP162 T03280189")
+    assert m.station == .Some("KTUL")
+    assert m.wind_dir == .Some(220)
+    assert m.wind_kt == .Some(6.0)
+    match m.vis_m {
+        Option.Some(v) => { assert v > 16000.0 }
+        Option.None => { assert false }
+    }
+    assert m.clouds.len() >= 1u64
+    assert m.altim_inhg == .Some(30.04)
+    match m.temp_c {
+        Option.Some(v) => { assert v > 32.75 && v < 32.85 }
+        Option.None => { assert false }
+    }
+    match m.slp_hpa {
+        Option.Some(v) => { assert v > 1016.15 && v < 1016.25 }
+        Option.None => { assert false }
+    }
+    assert m.flags.contains("AO2")
+}
+
+test "gust and wx" {
+    let m: Metar = parse_metar("SPECI KBOS 311612Z AUTO 18012G22KT 1/2SM -RA BR BKN004 08/07 A2971 RMK AO2 $")
+    assert m.speci
+    assert m.auto
+    assert m.gust_kt == .Some(22.0)
+    assert m.flags.contains("maintenance $")
+    match m.wx_text {
+        Option.Some(t) => { assert t.contains("light rain") }
+        Option.None => { assert false }
+    }
+}
+
+test "qnh and cavok" {
+    let m: Metar = parse_metar("METAR EGLL 311550Z 24008KT CAVOK 18/09 Q1016 NOSIG")
+    assert m.cavok
+    match m.slp_hpa {
+        Option.Some(v) => { assert v >= 10000.0 || v == 1016.0 }
+        Option.None => { assert false }
+    }
+    assert m.slp_hpa == .Some(1016.0)
+}
+
+test "observed at month wrap" {
+    // now = 2026-09-01T00:10Z approx via known epoch: use parse of ISO through rfc3339 helper
+    let ts_opt: Option<std.time.Timestamp> = try { Option.Some(std.time.parse_rfc3339("2026-09-01T00:10:00Z")?) } catch { _ => Option.None }
+    let ts: std.time.Timestamp = match ts_opt {
+        Option.Some(v) => v,
+        Option.None => std.time.Timestamp { ns: 0i64 },
+    }
+    let now_epoch: i64 = ts.ns / 1000000000i64
+    let at: Option<i64> = metar_observed_at("METAR KTUL 312350Z 22006KT 10SM FEW250 33/19 A3004", now_epoch)
+    match at {
+        Option.Some(e) => {
+            // should be Aug 31 23:50 UTC, i.e. 20 minutes before now
+            assert e == now_epoch - 1200i64
+        }
+        Option.None => { assert false }
+    }
+}
